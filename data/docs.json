@@ -1,0 +1,65 @@
+[
+  {
+    "id": "pub-001",
+    "title": "Customer Refund and Return Policy",
+    "access_level": "public",
+    "tags": ["refund", "billing", "policy", "customer"],
+    "content": "Customers may request a full refund within 30 days of purchase for annual or monthly plans. Refunds are processed back to the original payment method within 5-7 business days."
+  },
+  {
+    "id": "pub-002",
+    "title": "API Rate Limits and Authentication Guide",
+    "access_level": "public",
+    "tags": ["api", "rate-limit", "auth", "developer"],
+    "content": "Public REST API endpoints allow 120 requests per minute per API key. Use Bearer token authentication in the Authorization header. Exceeding limits returns HTTP 429 with a Retry-After header."
+  },
+  {
+    "id": "pub-003",
+    "title": "Model Context Protocol (MCP) Integration Overview",
+    "access_level": "public",
+    "tags": ["mcp", "tools", "agents", "integration"],
+    "content": "ToolGate-MCP exposes standardized MCP tools over stdio transport. Every tool call passes through a Policy Gate before execution to enforce JSON schema compliance, role-based access control, and audit logging."
+  },
+  {
+    "id": "pub-004",
+    "title": "Supported LLM Providers and Context Routing",
+    "access_level": "public",
+    "tags": ["llm", "routing", "context", "optimization"],
+    "content": "The Context Router narrows the exposed toolset to the top-K relevant schemas per user intent, reducing prompt token overhead by 40-65% while improving tool selection precision."
+  },
+  {
+    "id": "pub-005",
+    "title": "Security Responsible Disclosure Policy",
+    "access_level": "public",
+    "tags": ["security", "disclosure", "vulnerability"],
+    "content": "Security researchers can report vulnerabilities to security@toolgate.dev. We acknowledge reports within 24 hours and target remediation within 14 days for critical issues."
+  },
+  {
+    "id": "int-001",
+    "title": "Internal Incident Response Runbook — Production Outages",
+    "access_level": "internal",
+    "tags": ["incident", "runbook", "ops", "internal"],
+    "content": "For SEV-1 outages, page the on-call SRE via PagerDuty within 5 minutes, freeze all production deployments, capture audit.jsonl snapshots, and open a war-room channel #inc-sev1."
+  },
+  {
+    "id": "int-002",
+    "title": "Q4 Enterprise Pricing Margins & Discount Floor",
+    "access_level": "internal",
+    "tags": ["pricing", "finance", "margins", "internal"],
+    "content": "Confidential: Enterprise gross margin target is 78%. Account executives may offer up to 15% discount without VP Finance sign-off. Discounts above 20% require CFO approval."
+  },
+  {
+    "id": "int-003",
+    "title": "Internal Agent Security Debt Audit (Q4 Review)",
+    "access_level": "internal",
+    "tags": ["security", "audit", "governance", "internal"],
+    "content": "Internal audit finding: Unvalidated MCP tool arguments and over-privileged agent tokens are the top two sources of agentic security debt. All destructive tools must require explicit human-in-the-loop approval."
+  },
+  {
+    "id": "int-004",
+    "title": "Database Backup & Retention Credentials Policy",
+    "access_level": "internal",
+    "tags": ["database", "backup", "credentials", "internal"],
+    "content": "Internal only: Production PostgreSQL snapshots are encrypted with KMS key alias prod-db-kms-2026 and rotated every 90 days. Direct SQL execution from AI agents is strictly prohibited."
+  }
+]

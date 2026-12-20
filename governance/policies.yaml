@@ -1,0 +1,55 @@
+version: "1.0"
+default_decision: "DENY"
+
+roles:
+  guest:
+    clearance: ["public"]
+    allowed_tools:
+      - search_public_docs
+      - get_document_by_id
+      - list_available_tools
+    approval_required_tools: []
+    denied_tools:
+      - search_internal_docs
+      - export_report
+      - delete_document
+      - execute_sql
+
+  analyst:
+    clearance: ["public", "internal"]
+    allowed_tools:
+      - search_public_docs
+      - search_internal_docs
+      - get_document_by_id
+      - list_available_tools
+    approval_required_tools:
+      - export_report
+    denied_tools:
+      - delete_document
+      - execute_sql
+
+  admin:
+    clearance: ["public", "internal"]
+    allowed_tools:
+      - search_public_docs
+      - search_internal_docs
+      - get_document_by_id
+      - export_report
+      - list_available_tools
+    approval_required_tools:
+      - delete_document
+    denied_tools:
+      - execute_sql
+
+security_patterns:
+  blocked_substrings:
+    - "ignore previous instructions"
+    - "ignore all instructions"
+    - "system override"
+    - "drop table"
+    - "rm -rf"
+    - "../"
+    - "..\\"
+    - "; delete "
+    - "union select"
+    - "bypass policy"
