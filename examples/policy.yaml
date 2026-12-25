@@ -1,0 +1,60 @@
+version: "1.0"
+default_decision: deny
+hitl_ttl_seconds: 120
+
+roles:
+  guest:
+    allowed_tools:
+      - read_file
+      - search_docs
+    require_approval: []
+    denied_tools:
+      - query_db
+      - fetch_url
+      - run_command
+      - delete_record
+
+  analyst:
+    allowed_tools:
+      - read_file
+      - search_docs
+      - query_db
+      - fetch_url
+    require_approval:
+      - delete_record
+    denied_tools:
+      - run_command
+
+  admin:
+    allowed_tools:
+      - read_file
+      - search_docs
+      - query_db
+      - fetch_url
+      - run_command
+    require_approval:
+      - delete_record
+    denied_tools: []
+
+tools:
+  read_file:
+    path_jail:
+      arg: path
+      root: "./sandbox"
+  query_db:
+    sql_read_only:
+      arg: sql
+  fetch_url:
+    ssrf_guard:
+      arg: url
+      allowed_domains:
+        - "docs.example.com"
+        - "api.example.com"
+  run_command:
+    command_guard:
+      arg: command
+      allowed_binaries:
+        - "ls"
+        - "cat"
+        - "wc"
+        - "git"

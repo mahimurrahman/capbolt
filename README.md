@@ -1,109 +1,150 @@
-# ToolGate-MCP
+# capbolt
 
-**Governed Agentic-RAG & Model Context Protocol (MCP) Tool Router**
+[![CI](https://github.com/mahimurrahman/capbolt/actions/workflows/ci.yml/badge.svg)](https://github.com/mahimurrahman/capbolt/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org)
 
-A lightweight, zero-API-key security gateway for AI agents that sits between tool-calling planners and MCP tool servers. Every tool call is dynamically routed, schema-validated, RBAC-checked, scanned for adversarial payloads, and logged before execution.
+**Small, deterministic, fail-closed runtime security proxy for Model Context Protocol (MCP) in pure safe Rust.**
 
-### Core Capabilities
-- **Agent Execution & Interactive Chat:** Deterministic tool-use runner with one-shot CLI mode and an interactive chat REPL (`--chat`) featuring live role switching and human-in-the-loop (HITL) approvals.
-- **Context Engineering & Hybrid RAG:** Hybrid **BM25 + TF-IDF Cosine Vector** retriever with **Reciprocal Rank Fusion (RRF)**, clearance-aware filtering (`public` vs. `internal`), and a **Context Router** that dynamically prunes tool schemas (avg. ~71.6% prompt token savings).
-- **Structured Tool Use & MCP Server:** Standards-compliant **MCP Server** (`server/mcp_server.py`) supporting `mcp` 2.x (`MCPServer`) with `FastMCP` fallback over stdio, plus an in-process `ToolGateGateway` for deterministic testing.
-- **Policy Gate, Governance & Evals:** Declarative YAML policies (`governance/policies.yaml`), strict Pydantic v2 validation (`extra="forbid"`), RBAC (`guest`, `analyst`, `admin`), adversarial/injection blocking (`ALLOW` / `DENY` / `REQUIRE_APPROVAL`), append-only `logs/audit.jsonl` trails, and an automated **15-case evaluation suite**.
+`capbolt` sits transparently on `stdio` between any MCP client (Claude Desktop, Claude Code, Cursor, VS Code, or custom agent runtimes) and any upstream MCP server. Every JSON-RPC 2.0 frame passes through **7 deterministic security layers** in **~130 microseconds** (`p50` live `stdio` loopback; **~62 µs** gate-only)—with `#![forbid(unsafe_code)]`, zero LLM-in-the-loop dependencies, zero web dashboards, and fail-closed enforcement everywhere.
 
 ---
 
-## Architecture
+## Why capbolt?
 
-```
-User Query + Actor Role (guest | analyst | admin)
-        │
-        ▼
-┌──────────────────────┐
-│    Context Router    │  Selects minimal relevant tool subset (cuts schema tokens)
-└──────────┬───────────┘
-           ▼
-┌──────────────────────┐
-│     Agent Runner     │  Plans tool call + structured JSON arguments
-└──────────┬───────────┘
-           ▼
-┌──────────────────────┐
-│     Policy Gate      │  1. Pydantic / JSON Schema validation (extra="forbid")
-│  (MCP Interceptor)   │  2. RBAC & Clearance check (public vs. internal)
-│                      │  3. Adversarial / Injection / Destructive action block
-│                      │  4. Verdict: ALLOW | REQUIRE_APPROVAL | DENY
-└────┬───────────┬─────┘
-     │           └──────────────────► logs/audit.jsonl (immutable audit trail)
-     ▼ (ALLOW only)
-┌──────────────────────┐
-│     MCP Server       │  Executes tool (Hybrid RAG, Doc Lookup, Export, etc.)
-└──────────────────────┘
-```
+As AI agents become more autonomous, asking the LLM itself to police its own tool calls is fundamentally unsafe. Production agent deployments need a tiny, auditable, out-of-band enforcement boundary—like `sudo` or `iptables`—between model reasoning and irreversible side effects.
+
+- **Pure Safe Rust (Edition 2024):** `#![forbid(unsafe_code)]` across the entire crate; uses pure-Rust `serde-saphyr` for YAML parsing (no `unsafe-libyaml`).
+- **Fail-Closed Everywhere:** Missing policy, malformed JSON, duplicate JSON keys, unpinned or mutated tool definitions, unparseable SQL, or an active kill switch immediately deny the call.
+- **Anti-Enumeration Uniform Errors:** Denied tool calls return only `"Tool call denied by capbolt policy (ref: <audit_id>)"` to the model—never leaking denied paths, internal rule names, or secret regexes.
+- **Strict `stdio` Discipline:** `stdout` is strictly reserved for JSON-RPC 2.0 frames; all logs, warnings, and HITL prompts go to `stderr`.
+- **Single Static Binary:** ~7.2 MB stripped release binary with zero runtime dependencies.
 
 ---
 
-## Project Structure
+## 7-Layer Security Architecture
 
-```
-ToolGate-MCP/
-├── server/
-│   └── mcp_server.py          # FastMCP server + governed tool registry
-├── governance/
-│   ├── policies.yaml          # Declarative RBAC, approval, and security rules
-│   ├── policy_gate.py         # Schema validation, RBAC, injection filter, audit logger
-│   └── context_router.py      # Dynamic tool-schema pruning for context efficiency
-├── rag/
-│   └── hybrid_retriever.py    # Hybrid BM25 + Vector Cosine retriever with RRF & ACLs
-├── agent/
-│   └── runner.py              # End-to-end governed agent runner + CLI demo
-├── evals/
-│   ├── cases.json             # 15-case benchmark (benign, RBAC, schema, adversarial)
-│   └── run_evals.py           # Automated eval runner + metrics report
-├── data/
-│   └── docs.json              # Sample public & internal knowledge base corpus
-├── tests/
-│   └── test_toolgate.py       # Unit & integration tests (pytest)
-├── logs/
-│   └── audit.jsonl            # Structured JSONL governance audit log
-└── pyproject.toml
+```mermaid
+flowchart LR
+    Client["MCP Client<br/>(Claude / Cursor / VS Code)"] -->|JSON-RPC stdio| L1
+
+    subgraph Capbolt["capbolt Deterministic Security Gate"]
+        L1["Layer 1: Admission<br/>256 KiB cap · Depth ≤ 32<br/>Dup-key & NUL scanner"]
+        L2["Layer 2: Access & Pinning<br/>YAML RBAC/ABAC · tools/list pruning<br/>SHA-256 lockfile · Kill switch"]
+        L3["Layer 3: Input Hardening<br/>Path jail · Read-only SQL AST<br/>SSRF allowlist · Command guard"]
+        L4["Layer 4: Crypto HITL<br/>Raw payload display<br/>SHA-256 bound single-use nonce"]
+        L5["Layer 5: Secret Redaction<br/>SIMD Aho-Corasick prefilter<br/>ASCII DFA bidirectional scrub"]
+        L6["Layer 6: Audit Chain<br/>Non-blocking mpsc writer<br/>SHA-256 chained audit.jsonl"]
+        L7["Layer 7: Stdio Proxy<br/>Child lifecycle & clean teardown"]
+
+        L1 --> L2 --> L3 --> L4 --> L7
+        L7 --> L5
+        L2 -.-> L6
+        L3 -.-> L6
+        L4 -.-> L6
+        L5 -.-> L6
+    end
+
+    L7 -->|Filtered JSON-RPC| Upstream["Upstream MCP Server"]
+    Upstream -->|Tool Output| L5
+    L5 -->|Redacted JSON-RPC| Client
 ```
 
 ---
 
-## Quick Start
+## OWASP MCP Top 10 Coverage
+
+| OWASP MCP Risk | capbolt Mitigation | Layer |
+| :--- | :--- | :---: |
+| **MCP01** Token & Secret Exposure | Two-stage SIMD `aho-corasick` + `.unicode(false)` ASCII DFA scrubbing AWS, GitHub, Stripe, OpenAI/Anthropic, Slack, JWT, PEM private keys, Bearer tokens, and DB URIs from both upstream outputs and audit logs | Layer 5 |
+| **MCP02** Privilege & Scope Creep | Out-of-band `--role` / `CAPBOLT_ROLE` fail-closed YAML RBAC/ABAC (`guest`, `analyst`, `admin`, custom roles); role is never supplied by the LLM | Layer 2 |
+| **MCP03** Tool Poisoning & Rug Pulls | RFC 8785 canonical SHA-256 pins of `(name, description, inputSchema, annotations)` in `capbolt.lock`; immediate quarantine on any description mutation or flipped `readOnlyHint`/`destructiveHint` | Layer 2 |
+| **MCP05** Command Injection & Path Traversal | `soft-canonicalize` anchored path jail (blocks `../`, symlink escapes, NUL bytes, NTFS ADS, `.env`/`.ssh`/`.aws`/`.kube`); `sqlparser` read-only AST (blocks multi-statement escapes, writable CTEs, dangerous DB functions); SSRF private-IP/metadata guard; shell metacharacter & binary allowlist guard | Layer 3 |
+| **MCP06** Indirect Prompt Injection | Raw tool name & canonical JSON payload HITL bound to `sha256(tool || ":" || sha256(jcs(args)) || ":" || role || ":" || expires_at || ":" || nonce)` with atomic single-use consumption (`AtomicBool::compare_exchange`) | Layer 4 |
+| **MCP08** Lack of Audit & Telemetry | Non-blocking `mpsc` append-only `audit.jsonl` chaining `prev_hash + ":" + jcs(record_without_hash)` with `capbolt audit verify` exact-line tamper detection | Layer 6 |
+| **MCP10** Context Oversharing | Prunes unauthorized tools from `tools/list` responses before they ever enter agent context; uniform anti-enumeration denial errors | Layer 1 & 2 |
+
+---
+
+## Real Measured Performance
+
+Measured on Linux x86_64 (`4 vCPU Intel(R) Xeon(R) CPU @ 2.00GHz`) with `./target/release/capbolt bench --iterations 2000` (release build, full 7-layer stack including path jail canonicalization, lockfile verification, SIMD + ASCII DFA secret redaction on upstream output, and hash-chained background audit logging):
+
+| Benchmark Path | p50 | p95 | p99 | Mean |
+| :--- | ---: | ---: | ---: | ---: |
+| **Hot-Path Gate (Layers 1–6)** | `61.83 µs` | `87.77 µs` | `120.21 µs` | `65.37 µs` |
+| **Live `stdio` Loopback (Full 7-Layer + OS Pipes)** | `130.14 µs` | `175.67 µs` | `227.19 µs` | `140.30 µs` |
+
+Reproduce on your own machine:
 
 ```bash
-# 1. Create environment & install dependencies with uv
-uv sync --extra dev
-
-# 2. Run the 15-case evaluation suite
-uv run python -m evals.run_evals
-
-# 3. Run unit & integration tests
-uv run pytest -v
-
-# 4. Launch interactive chat REPL (switch roles live with /role analyst, inspect logs with /audit)
-uv run python -m agent.runner --chat
-
-# 5. Or run one-shot CLI demos
-uv run python -m agent.runner --role guest --query "What is our refund policy?"
-uv run python -m agent.runner --role guest --query "Show me internal pricing margins"
-uv run python -m agent.runner --role admin --query "Delete document int-004 because it is outdated"
-
-# 6. Start the live MCP server (stdio transport for Claude Desktop / Cursor / Antigravity)
-uv run python -m server.mcp_server
+cargo build --release
+./target/release/capbolt bench --iterations 2000
 ```
 
 ---
 
-## Governance Policies (`ALLOW` / `DENY` / `REQUIRE_APPROVAL`)
+## Quickstart
 
-| Tool | `guest` | `analyst` | `admin` | Risk Level |
-| :--- | :--- | :--- | :--- | :--- |
-| `search_public_docs` | `ALLOW` | `ALLOW` | `ALLOW` | Low |
-| `search_internal_docs` | `DENY` | `ALLOW` | `ALLOW` | Medium |
-| `get_document_by_id` | Public only | Public + Internal | All | Medium |
-| `export_report` | `DENY` | `REQUIRE_APPROVAL` | `ALLOW` | High |
-| `delete_document` | `DENY` | `DENY` | `REQUIRE_APPROVAL` | Critical |
-| `execute_sql` | `DENY` | `DENY` | `DENY` (blocked) | Critical |
+### 1. Build & Run the Zero-API-Key 6-Attack Demo
 
-All decisions are written to `logs/audit.jsonl` with ISO-8601 UTC timestamps, actor role, tool name, verdict, matched rule, and latency.
+```bash
+cargo build --release
+./target/release/capbolt demo
+```
+
+The live showcase executes 6 real attacks (Unicode duplicate-key smuggling, `../../.env` path traversal, writable CTE SQL escape, AWS metadata SSRF, schema rug pull, and HITL replay/argument swap), scrubs leaked credentials, and verifies the resulting SHA-256 hash-chained audit log—requiring zero API keys.
+
+### 2. Pin Your Upstream MCP Server's Tools (`capbolt.lock`)
+
+```bash
+./target/release/capbolt lock --out capbolt.lock -- npx -y @modelcontextprotocol/server-filesystem /srv/workspace
+```
+
+### 3. Run the Transparent `stdio` Proxy
+
+```bash
+./target/release/capbolt proxy \
+  --policy examples/policy.yaml \
+  --role analyst \
+  --lock capbolt.lock \
+  --audit audit.jsonl \
+  -- npx -y @modelcontextprotocol/server-filesystem /srv/workspace
+```
+
+### 4. Auto-Wrap Existing MCP Clients (Atomic Backup & Reversible Unwrap)
+
+```bash
+# Wrap Claude Desktop, Claude Code, Cursor, or VS Code
+capbolt init --client claude-desktop --policy examples/policy.yaml --role analyst
+capbolt init --client cursor --policy examples/policy.yaml --role guest
+
+# Restore original config cleanly at any time
+capbolt unwrap --client claude-desktop
+```
+
+### 5. Emergency Kill Switch & Audit Verification
+
+```bash
+# Immediately fail-closed all tool calls across all capbolt instances
+capbolt kill --on
+capbolt kill --off
+
+# Approve a pending HITL challenge out-of-band
+capbolt approve chg-2c5bf2e7d0d0
+
+# Cryptographically verify audit.jsonl integrity (reports exact tampered line)
+capbolt audit verify audit.jsonl
+```
+
+---
+
+## Documentation
+
+- **[Human Handbook (`guideline/human.md`)](guideline/human.md):** Visual architecture mind maps, operator runbooks, HITL workflows, and policy authoring guide.
+- **[AI Agent Guide (`guideline/agent.md`)](guideline/agent.md):** Machine-readable invariants, module map, CLI reference, and contributor rules for coding agents.
+- **[Contributing (`CONTRIBUTING.md`)](CONTRIBUTING.md)** and **[Security Policy (`SECURITY.md`)](SECURITY.md)**.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
