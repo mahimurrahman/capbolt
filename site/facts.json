@@ -1,21 +1,21 @@
 {
   "schema_version": 1,
   "name": "capbolt",
-  "version": "0.2.0",
-  "tag": "v0.2.0",
+  "version": "0.3.0",
+  "tag": "v0.3.0",
   "status": "experimental",
   "headline_claim": "A changed MCP tool never runs.",
   "license": "Apache-2.0",
   "edition": "2024",
   "rust_version": "1.89",
   "repository": "https://github.com/mahimurrahman/capbolt",
-  "source_commit": "dacf7f7",
-  "generated_at": "2026-12-26T04:45:19Z",
-  "release_url": "https://github.com/mahimurrahman/capbolt/releases/tag/v0.2.0",
-  "download_base_url": "https://github.com/mahimurrahman/capbolt/releases/download/v0.2.0",
-  "binary_bytes": 7573664,
+  "source_commit": "71b0e07",
+  "generated_at": "2026-12-26T05:58:24Z",
+  "release_url": "https://github.com/mahimurrahman/capbolt/releases/tag/v0.3.0",
+  "download_base_url": "https://github.com/mahimurrahman/capbolt/releases/download/v0.3.0",
+  "binary_bytes": 7572632,
   "unsafe_code": "forbidden (#![forbid(unsafe_code)])",
-  "test_count": 19,
+  "test_count": 21,
   "tests": [
     {
       "file": "tests/adversarial.rs",
@@ -92,6 +92,14 @@
     {
       "file": "tests/security_fixes.rs",
       "name": "fix3_command_guard_rejects_freeform_string_and_enforces_exact_argv"
+    },
+    {
+      "file": "tests/security_fixes.rs",
+      "name": "v030_ansi_and_unicode_bidi_tag_sanitizer_hitl_and_rug_pull"
+    },
+    {
+      "file": "tests/security_fixes.rs",
+      "name": "v030_audit_fixes_duplicate_id_bounded_read_sql_redactor_policy_and_lockfile"
     }
   ],
   "benchmarks": {
@@ -99,28 +107,28 @@
     "os": "Linux",
     "arch": "x86_64",
     "hot_path_gate_us": {
-      "p50": 62.33,
-      "p95": 120.15,
-      "p99": 424.14,
-      "mean": 73.31
+      "p50": 62.83,
+      "p95": 104.9,
+      "p99": 406.32,
+      "mean": 72.02
     },
-    "stdio_loopback_mean_us": 149.28
+    "stdio_loopback_mean_us": 105.52
   },
   "known_limits": [
     "Experimental pre-1.0 software; do not rely on CapBolt as your only security boundary.",
     "Two-process HITL approval files live under CAPBOLT_APPROVAL_DIR (default ~/.capbolt); keep that directory outside agent-writable paths so an agent with shell access cannot approve itself.",
-    "SQL AST validation is defense-in-depth with an allowlist of pure functions and no FROM table functions; always connect upstream with a read-only database user.",
+    "SQL AST validation is defense-in-depth with an allowlist of pure functions, no FROM table functions, no EXPLAIN ANALYZE, and no nested FOR UPDATE/SELECT INTO; always connect upstream with a read-only database user.",
     "command_guard accepts exact allowed_argv arrays only; free-form command strings are rejected.",
     "stdio transport only (no HTTP/SSE server), and SSRF URL checks do not prevent DNS rebinding or network MITM after validation.",
-    "Legacy v0.1.0 had bypasses in notification-before-tools/list framing, two-process CLI approvals, free-form command guard, and SQL FROM/denylist checks; fixed with regression tests in v0.2.0."
+    "Legacy v0.1.0 bypasses (framing, HITL, command guard, SQL FROM/denylist) were fixed in v0.2.0; v0.3.0 adds ANSI/bidi/tag display sanitization, bounded reads, duplicate-id rejection, case-insensitive redactor prefiltering, deny_unknown_fields, and optional MCP 2025 lockfile fields."
   ],
   "protects": [
-    "Prevents a tool modified after lockfile pinning from being shown or run once verified via a filtered tools/list response.",
-    "Rejects duplicate JSON keys (including \\uXXXX escapes), raw or escaped NUL bytes, nesting depth > 32, and frames > 256 KiB.",
-    "Enforces default-deny YAML RBAC/ABAC roles supplied out-of-band (--role / CAPBOLT_ROLE) and prunes denied tools from tools/list.",
-    "Supports two-process HITL approvals (capbolt proxy + capbolt approve) bound to SHA-256 of canonical args with single-use consumption.",
+    "Prevents a tool modified after lockfile pinning (including hidden bidi/tag chars or optional title/outputSchema/icons/execution/_meta fields) from being shown or run once verified via a filtered tools/list response.",
+    "Bounds incoming frames before parsing (256 KiB cap), rejects duplicate JSON keys (including \\uXXXX escapes), raw or escaped NUL bytes, nesting depth > 32, and duplicate in-flight JSON-RPC request IDs.",
+    "Enforces default-deny YAML RBAC/ABAC roles supplied out-of-band (--role / CAPBOLT_ROLE), rejects unknown policy keys, and prunes denied tools from tools/list.",
+    "Supports two-process HITL approvals (capbolt proxy + capbolt approve) with Unix 0600 atomic file creation, ANSI/bidi-sanitized raw review on stderr, SHA-256 binding, single-use consumption, and approval-token stripping before forwarding.",
     "Blocks path traversal, symlinks escaping the jail root, NTFS ADS syntax, and sensitive path segments (.env, .ssh, .aws, .kube).",
-    "Scrubs known secret patterns (AWS, GitHub, Stripe, OpenAI/Anthropic, Slack, JWT, PEM keys, Bearer tokens, DB URIs) from outputs and audit logs.",
+    "Strips ANSI escapes and Unicode bidi/tag concealment chars before scrubbing known secret patterns (AWS, GitHub, Stripe, OpenAI/Anthropic, Slack, JWT, PEM keys, Bearer tokens, DB URIs) case-insensitively from outputs and audit logs.",
     "Produces SHA-256 hash-chained audit.jsonl with exact-line tamper verification via capbolt audit verify."
   ],
   "does_not_protect": [
@@ -128,38 +136,38 @@
     "Does not replace a read-only database role or OS/container sandboxing for upstream MCP servers.",
     "Does not proxy remote HTTP/SSE MCP transports.",
     "Does not prevent DNS rebinding or TLS/network attacks after an allowed HTTPS domain passes Layer 3 URL parsing.",
-    "Does not guarantee DLP completeness for arbitrary custom secret formats outside the configured regex rules."
+    "Does not detect natural-language prompt injection or guarantee DLP completeness outside configured regex rules."
   ],
   "layers": [
     {
       "id": "L1",
       "name": "Admission",
       "module": "src/admission.rs",
-      "summary": "256 KiB cap, JSON depth \u2264 32, raw and \\u0000 NUL rejection, raw-byte duplicate-key scanner."
+      "summary": "Bounded 256 KiB reader, JSON depth \u2264 32, raw and \\u0000 NUL rejection, O(N) raw-byte duplicate-key scanner."
     },
     {
       "id": "L2",
       "name": "Access & Schema Pinning",
       "module": "src/policy.rs, src/lockfile.rs",
-      "summary": "Default-deny YAML RBAC/ABAC, tools/list pruning, RFC 8785 SHA-256 lockfile, notifications/tools/list_changed invalidation, kill switch."
+      "summary": "Default-deny YAML RBAC/ABAC (deny_unknown_fields), tools/list pruning, raw RFC 8785 SHA-256 lockfile (+ MCP 2025 fields), list_changed invalidation, kill switch."
     },
     {
       "id": "L3",
       "name": "Input Hardening",
       "module": "src/hardening.rs",
-      "summary": "Anchored path jail, read-only SQL AST with strict function allowlist and no FROM table functions, SSRF allowlist, exact allowed_argv command guard."
+      "summary": "Anchored path jail, read-only SQL AST (pure function allowlist, no FROM table functions, no EXPLAIN ANALYZE or nested locks/INTO), SSRF allowlist, exact allowed_argv command guard."
     },
     {
       "id": "L4",
       "name": "Cryptographic HITL",
       "module": "src/hitl.rs",
-      "summary": "Raw tool and canonical JSON review on stderr, atomic two-process pending/decision files, SHA-256 binding, single-use consumption."
+      "summary": "ANSI/bidi-sanitized raw tool and canonical JSON review on stderr, Unix 0600 atomic two-process files, SHA-256 binding, single-use consumption."
     },
     {
       "id": "L5",
-      "name": "Secret Redaction",
+      "name": "Display Sanitization & Secret Redaction",
       "module": "src/redactor.rs",
-      "summary": "SIMD aho-corasick prefilter + ASCII DFA regexes scrubbing outputs and audit records."
+      "summary": "ANSI CSI/OSC + Unicode bidi/tag stripper run before case-insensitive SIMD aho-corasick + ASCII DFA secret redaction."
     },
     {
       "id": "L6",
@@ -171,7 +179,7 @@
       "id": "L7",
       "name": "Concurrent stdio Proxy",
       "module": "src/proxy.rs",
-      "summary": "Bidirectional id-matched JSON-RPC proxy handling notifications and server-to-client requests without deadlock."
+      "summary": "Bidirectional id-matched JSON-RPC proxy rejecting duplicate in-flight IDs, stripping approval tokens, and forwarding notifications/server requests without deadlock."
     }
   ],
   "cli_commands": [

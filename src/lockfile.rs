@@ -81,6 +81,13 @@ pub fn hash_tool_definition(tool: &Value) -> Result<(String, String), LockfileEr
         "annotations".to_string(),
         obj.get("annotations").cloned().unwrap_or(Value::Null),
     );
+    // Include MCP 2025 metadata fields when present so mutations are caught while keeping
+    // digests backward-compatible for tool definitions that omit them.
+    for extra in ["title", "outputSchema", "icons", "execution", "_meta"] {
+        if let Some(val) = obj.get(extra) {
+            canonical_obj.insert(extra.to_string(), val.clone());
+        }
+    }
 
     let jcs = canonicalize_jcs(&Value::Object(canonical_obj));
     Ok((name.to_string(), sha256_hex(&jcs)))
@@ -178,7 +185,13 @@ impl Lockfile {
         }
         let content = serde_json::to_string_pretty(self)
             .map_err(|e| LockfileError::IoError(e.to_string()))?;
-        fs::write(path, format!("{content}\n")).map_err(|e| LockfileError::IoError(e.to_string()))
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        fs::write(&tmp, format!("{content}\n"))
+            .map_err(|e| LockfileError::IoError(e.to_string()))?;
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            LockfileError::IoError(e.to_string())
+        })
     }
 }
 
@@ -204,16 +217,15 @@ pub fn read_tools_list_response<R: std::io::BufRead>(
     let mut buf = Vec::new();
 
     for _ in 0..MAX_SKIPPED_FRAMES {
-        buf.clear();
-        let n = reader
-            .read_until(b'\n', &mut buf)
-            .map_err(|e| format!("failed reading tools/list from upstream: {e}"))?;
-        if n == 0 {
+        let Some(_) = crate::admission::read_bounded_line(
+            reader,
+            &mut buf,
+            crate::admission::MAX_FRAME_BYTES,
+        )
+        .map_err(|e| format!("failed reading tools/list from upstream: {e}"))?
+        else {
             return Err("upstream closed stdout before returning tools/list response".into());
-        }
-        while matches!(buf.last(), Some(b'\n' | b'\r')) {
-            buf.pop();
-        }
+        };
         if buf.is_empty() {
             continue;
         }

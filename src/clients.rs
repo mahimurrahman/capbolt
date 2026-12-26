@@ -91,7 +91,7 @@ pub fn wrap_client_config(
         let Some(orig_cmd) = obj.get("command").and_then(Value::as_str).map(String::from) else {
             continue;
         };
-        if orig_cmd == capbolt_bin || orig_cmd.ends_with("/capbolt") || orig_cmd == "capbolt" {
+        if is_capbolt_command(&orig_cmd, capbolt_bin) {
             continue; // Already wrapped
         }
         let orig_args: Vec<String> = obj
@@ -125,6 +125,16 @@ pub fn wrap_client_config(
     Ok(wrapped_count)
 }
 
+fn is_capbolt_command(cmd: &str, capbolt_bin: &str) -> bool {
+    cmd == capbolt_bin
+        || cmd == "capbolt"
+        || cmd == "capbolt.exe"
+        || cmd.ends_with("/capbolt")
+        || cmd.ends_with("/capbolt.exe")
+        || cmd.ends_with("\\capbolt")
+        || cmd.ends_with("\\capbolt.exe")
+}
+
 /// Unwrap all `capbolt proxy ... -- <orig_cmd...>` entries in an MCP client config,
 /// restoring original commands and args atomically.
 pub fn unwrap_client_config(client: McpClient, config_path: &Path) -> Result<usize, String> {
@@ -149,7 +159,7 @@ pub fn unwrap_client_config(client: McpClient, config_path: &Path) -> Result<usi
         let Some(cmd) = obj.get("command").and_then(Value::as_str) else {
             continue;
         };
-        if !(cmd == "capbolt" || cmd.ends_with("/capbolt") || cmd.ends_with("\\capbolt.exe")) {
+        if !is_capbolt_command(cmd, "capbolt") {
             continue;
         }
         let args: Vec<String> = obj

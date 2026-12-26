@@ -5,7 +5,7 @@
 //! - Stage 2: `.unicode(false)` ASCII DFA regexes scrubbing AWS, GitHub, Stripe, OpenAI/Anthropic,
 //!   Slack, JWT, PEM private keys, Bearer tokens, and DB URIs from BOTH upstream outputs and audit logs.
 
-use aho_corasick::AhoCorasick;
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -37,9 +37,7 @@ const PREFILTER_PREFIXES: &[&str] = &[
     "mongodb://",
     "mongodb+srv://",
     "redis://",
-    "Bearer ",
-    "bearer ",
-    "BEARER ",
+    "bearer",
 ];
 
 struct SecretRule {
@@ -68,8 +66,10 @@ impl Default for SecretRedactor {
 
 impl SecretRedactor {
     pub fn new() -> Self {
-        let prefilter =
-            AhoCorasick::new(PREFILTER_PREFIXES).expect("static prefilter patterns must compile");
+        let prefilter = AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build(PREFILTER_PREFIXES)
+            .expect("static prefilter patterns must compile");
 
         let specs: &[(&str, &str, ReplaceMode)] = &[
             (
@@ -205,5 +205,112 @@ impl SecretRedactor {
             }
             _ => {}
         }
+    }
+}
+
+/// Returns true if `ch` is a Unicode bidi override/isolate/mark or tag character
+/// commonly abused to hide prompt injections or disguise HITL arguments.
+#[inline]
+fn is_concealment_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+/// Deterministically strip ANSI escape sequences (CSI, OSC, DCS/PM/APC, stray ESC)
+/// and Unicode bidi/tag concealment characters from display text.
+///
+/// Fast path: returns `Cow::Borrowed(input)` with zero allocation when no escape or
+/// concealment character is present.
+pub fn sanitize_display_text(input: &str) -> Cow<'_, str> {
+    if !input
+        .chars()
+        .any(|c| matches!(c, '\x1b' | '\u{009B}' | '\u{009D}') || is_concealment_char(c))
+    {
+        return Cow::Borrowed(input);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if is_concealment_char(ch) {
+            continue;
+        }
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                // CSI: ESC [ <param/intermediate 0x20..=0x3F>* <final 0x40..=0x7E>
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: ESC ] ... (BEL | ST)
+                // DCS/PM/APC: ESC P / ^ / _ ... ST
+                Some(']' | 'P' | '^' | '_') => {
+                    let is_osc = chars.next() == Some(']');
+                    while let Some(c) = chars.next() {
+                        if is_osc && c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Strip bare ESC without swallowing unrelated printable text
+                _ => {}
+            }
+            continue;
+        }
+        // 8-bit C1 CSI (U+009B)
+        if ch == '\u{009B}' {
+            for c in chars.by_ref() {
+                if ('\x40'..='\x7e').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        // 8-bit C1 OSC (U+009D)
+        if ch == '\u{009D}' {
+            for c in chars.by_ref() {
+                if c == '\x07' || c == '\u{009C}' {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+
+    Cow::Owned(out)
+}
+
+/// Recursively strip ANSI escapes and Unicode bidi/tag concealment characters from all
+/// string values in a JSON `Value` in place. Returns the number of strings modified.
+pub fn sanitize_json_display_in_place(value: &mut Value) -> usize {
+    match value {
+        Value::String(s) => {
+            if let Cow::Owned(cleaned) = sanitize_display_text(s) {
+                *s = cleaned;
+                1
+            } else {
+                0
+            }
+        }
+        Value::Array(items) => items.iter_mut().map(sanitize_json_display_in_place).sum(),
+        Value::Object(map) => map.values_mut().map(sanitize_json_display_in_place).sum(),
+        _ => 0,
     }
 }

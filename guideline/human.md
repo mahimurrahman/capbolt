@@ -1,70 +1,67 @@
 # capbolt — Human Operator Handbook
 
-> **Status: Experimental (`v0.2.0`).** Do not rely on `capbolt` as your only security boundary.
-
-This handbook explains how `capbolt` protects `stdio` MCP tools, how two-process approvals work, and what limits you should plan around.
+> **Experimental (`v0.3.0`).** Do not rely on `capbolt` as your sole security boundary.  
+> Interactive attack replay, client setup switcher & `policy.yaml` builder: **[capbolt-web.vercel.app](https://capbolt-web.vercel.app)**.
 
 ## Request Lifecycle
 
-Every JSON-RPC 2.0 frame moves through the concurrent bidirectional proxy (`src/proxy.rs`). Responses are matched by JSON-RPC `id`, notifications are forwarded cleanly, and `notifications/tools/list_changed` clears the verified tool cache until a fresh filtered `tools/list` completes.
+Every JSON-RPC 2.0 frame crosses the concurrent bidirectional proxy (`src/proxy.rs`). Replies match by `id`; `notifications/tools/list_changed` clears verified state until a fresh filtered `tools/list` finishes.
 
 ```mermaid
 flowchart TD
-    Start["Incoming Client JSON-RPC Frame"] --> L1{"L1: Valid size, depth ≤ 32,<br/>no NULs, no duplicate keys?"}
-    L1 -- No --> Deny["Return uniform error:<br/>Tool call denied by capbolt policy (ref: id)"]
-    L1 -- Yes --> KS{"L2: KILL_SWITCH absent & readable?"}
+    In["Client JSON-RPC Frame"] --> L1{"L1: ≤ 256 KiB, depth ≤ 32,<br/>no NULs or dup keys?"}
+    L1 -- No --> Deny["Uniform error:<br/>Tool call denied by capbolt policy (ref: id)"]
+    L1 -- Yes --> KS{"L2: KILL_SWITCH<br/>absent & readable?"}
     KS -- No --> Deny
-    KS -- Yes --> Lock{"L2: Tool verified from filtered tools/list<br/>& matches capbolt.lock SHA-256?"}
+    KS -- Yes --> Lock{"L2: Verified via tools/list<br/>& raw SHA-256 matches lock?"}
     Lock -- No --> Deny
     Lock -- Yes --> RBAC{"L2: Role allows tool?"}
     RBAC -- No --> Deny
-    RBAC -- Yes --> L3{"L3: Path jail, SQL allowlist,<br/>SSRF guard, exact argv pass?"}
+    RBAC -- Yes --> L3{"L3: Path, SQL allowlist,<br/>SSRF & exact argv pass?"}
     L3 -- No --> Deny
     L3 -- Yes --> HITL{"L4: require_approval?"}
-    HITL -- Yes --> Wait["Persist challenge in CAPBOLT_APPROVAL_DIR,<br/>print raw payload to stderr & wait up to TTL"]
-    Wait --> Dec{"Valid unexpired single-use<br/>SHA-256 decision?"}
+    HITL -- Yes --> Wait["Write pending file in CAPBOLT_APPROVAL_DIR;<br/>print ANSI/bidi-clean payload to stderr"]
+    Wait --> Dec{"Valid single-use<br/>SHA-256 decision?"}
     Dec -- No --> Deny
-    Dec -- Yes --> Exec["L7: Forward to Upstream MCP Server"]
-    HITL -- No --> Exec
-    Exec --> L5["L5: Redact known secret patterns"]
-    L5 --> L6["L6: Append SHA-256 record to audit.jsonl"]
-    L6 --> Return["Return matched JSON-RPC response"]
+    Dec -- Yes --> Up["L7: Forward to Upstream MCP"]
+    HITL -- No --> Up
+    Up --> L5["L5: Scrub secrets & ANSI/bidi chars"]
+    L5 --> L6["L6: Append SHA-256 audit.jsonl"]
+    L6 --> Out["Return id-matched response"]
 ```
 
 ## Operator Playbooks
 
-### 1. Pin Upstream Tools Safely
+### 1. Pin Upstream Tools
 
 ```bash
 capbolt lock --out capbolt.lock -- npx -y @modelcontextprotocol/server-filesystem ./sandbox
 ```
 
-`capbolt lock` skips early notifications or log frames emitted before the `tools/list` reply and matches by JSON-RPC `id`.
+Skips early server notifications/logs and matches the `tools/list` reply by `id`. Tool definitions (including optional `title`, `outputSchema`, `icons`, `execution`, `_meta`) are hashed **raw** (un-sanitized) so inserting hidden bidi or ANSI characters triggers quarantine.
 
-### 2. Configure Exact `allowed_argv` and Read-Only SQL
+### 2. Exact `allowed_argv` & Read-Only SQL
 
-- **`command_guard`:** Only exact argument arrays (`allowed_argv`) are accepted. Free-form command strings are rejected. Binaries may not contain `/` or `\`.
-- **`sql_read_only`:** Only single-statement read-only queries using functions in `ALLOWED_SQL_FUNCTIONS` are permitted; table-valued functions in `FROM` (like `pg_ls_dir`) and sequence/mutating functions (like `setval`, `nextval`) are blocked. **Always connect upstream with a read-only database user.**
+- **`command_guard`:** Exact `allowed_argv` string arrays only; free-form command strings and `/` or `\` in `argv[0]` are rejected.
+- **`sql_read_only`:** Single-statement read-only queries using `ALLOWED_SQL_FUNCTIONS` only; `FROM` table functions (e.g., `pg_ls_dir`), `EXPLAIN ANALYZE`, nested `FOR UPDATE` / `SELECT INTO`, and mutating/sequence calls (`setval`, `nextval`) are blocked. **Always connect upstream with a read-only database user.**
 
 ### 3. Two-Process HITL Approvals
 
-Set `CAPBOLT_APPROVAL_DIR` to a directory that the **agent process cannot write to** (otherwise an agent with shell access could approve its own requests):
+Point `CAPBOLT_APPROVAL_DIR` at a directory the **agent process cannot write to** (otherwise an agent with shell access can approve its own requests):
 
 ```bash
 # Terminal 1 (proxy)
 CAPBOLT_APPROVAL_DIR=/secure/approvals capbolt proxy \
-  --policy examples/policy.yaml \
-  --role analyst \
-  --lock capbolt.lock \
-  -- <upstream>
+  --policy examples/policy.yaml --role analyst --lock capbolt.lock -- <upstream>
 
 # Terminal 2 (human operator approves exact raw payload)
 CAPBOLT_APPROVAL_DIR=/secure/approvals capbolt approve chg-xxxxxxxxxxxx
 ```
 
-Approvals are written atomically (`0600` on Unix), bound to `sha256(tool_name || ":" || sha256(jcs(args)) || ":" || role || ":" || expires_at || ":" || nonce)`, and consumed once via atomic rename-and-remove. Replay, expiry, and argument swaps are denied.
+- Display output on `stderr` strips ANSI CSI/OSC escapes, Unicode bidi overrides/isolates, and Unicode tag chars to stop concealed-argument tricks.
+- Files are written atomically (`0600` on Unix), bound to `sha256(tool_name || ":" || sha256(jcs(args)) || ":" || role || ":" || expires_at || ":" || nonce)`, and consumed once via atomic rename-and-remove.
 
-### 4. Emergency Kill Switch & Audit Verification
+### 4. Kill Switch & Audit Verification
 
 ```bash
 capbolt kill --on
@@ -74,9 +71,9 @@ capbolt kill --off
 
 ## Known Limits
 
-- Experimental pre-1.0 software.
-- Keep `CAPBOLT_APPROVAL_DIR` outside agent-writable directories.
-- SQL AST filtering does not replace a read-only database user.
-- `stdio` transport only (no HTTP/SSE).
-- SSRF checks do not stop DNS rebinding after URL parsing.
+- Experimental pre-1.0 software (`v0.3.0`).
+- Isolate `CAPBOLT_APPROVAL_DIR` from agent write access.
+- SQL AST filtering requires a read-only database user.
+- Exact `allowed_argv` arrays only (no free-form shell strings).
+- `stdio` only (no HTTP/SSE); SSRF checks do not block DNS rebinding.
 - Secret redaction is pattern-based, not DLP-complete.

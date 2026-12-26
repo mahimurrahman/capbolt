@@ -11,11 +11,13 @@
 
 use crate::admission::{canonicalize_jcs, sha256_hex};
 use crate::lockfile::constant_time_eq;
+use crate::redactor::sanitize_display_text;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,7 +38,8 @@ pub struct ApprovalChallenge {
 
 impl ApprovalChallenge {
     /// Render the exact raw tool name and canonical JSON payload for human inspection.
-    /// Never uses an AI-generated summary.
+    /// Never uses an AI-generated summary. Strips ANSI escapes and Unicode bidi/tag
+    /// concealment characters so attackers cannot hide arguments from human reviewers.
     pub fn format_raw_review(&self) -> String {
         format!(
             "=== CAPBOLT HITL APPROVAL REQUIRED ===\n\
@@ -48,10 +51,10 @@ impl ApprovalChallenge {
              Expires At   : {} (unix)\n\
              Nonce        : {}\n\
              Binding Hash : {}",
-            self.challenge_id,
-            self.role,
-            self.tool_name,
-            self.canonical_args,
+            sanitize_display_text(&self.challenge_id),
+            sanitize_display_text(&self.role),
+            sanitize_display_text(&self.tool_name),
+            sanitize_display_text(&self.canonical_args),
             self.args_sha256,
             self.expires_at,
             self.nonce,
@@ -311,21 +314,37 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed to set 0700 permissions on '{}': {e}", dir.display()))?;
     }
     Ok(())
 }
 
 fn atomic_write_private(target: &Path, content: &str) -> Result<(), String> {
-    let tmp = target.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, content).map_err(|e| format!("failed to write '{}': {e}", tmp.display()))?;
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+    let tmp = target.with_extension(format!("tmp.{}.{suffix}", std::process::id()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    fs::rename(&tmp, target)
-        .map_err(|e| format!("failed to atomically replace '{}': {e}", target.display()))
+    let write_res = (|| -> Result<(), String> {
+        let mut file = opts
+            .open(&tmp)
+            .map_err(|e| format!("failed to create '{}': {e}", tmp.display()))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("failed to write '{}': {e}", tmp.display()))
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    fs::rename(&tmp, target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("failed to atomically replace '{}': {e}", target.display())
+    })
 }
 
 /// Out-of-band file-backed approval store for two-process `capbolt proxy` + `capbolt approve`.

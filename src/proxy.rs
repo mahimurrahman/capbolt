@@ -7,7 +7,10 @@
 //!   server notifications, and relays server-to-client requests/replies without deadlock.
 //! - Clean child teardown on EOF, SIGINT, or SIGTERM.
 
-use crate::admission::{admit_frame, canonicalize_jcs, sha256_hex, uniform_deny_message};
+use crate::admission::{
+    MAX_FRAME_BYTES, admit_frame, canonicalize_jcs, read_bounded_line, sha256_hex,
+    uniform_deny_message,
+};
 use crate::audit::{AuditEventInput, AuditWriter};
 use crate::hardening::validate_tool_args;
 use crate::hitl::{
@@ -15,7 +18,7 @@ use crate::hitl::{
 };
 use crate::lockfile::Lockfile;
 use crate::policy::{PolicyConfig, PolicyDecision, check_kill_switch};
-use crate::redactor::SecretRedactor;
+use crate::redactor::{SecretRedactor, sanitize_json_display_in_place};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -380,8 +383,13 @@ impl SecurityGate {
         }
     }
 
-    /// Layer 5: Scrub secrets from an upstream JSON-RPC response before returning to the agent.
+    /// Layer 5: Strip ANSI/Unicode bidi/tag concealment characters and scrub secrets from an
+    /// upstream JSON-RPC response before returning to the agent.
+    ///
+    /// Display sanitization runs BEFORE secret redaction so secrets split by hidden bidi/tag
+    /// characters are reassembled and scrubbed.
     pub fn redact_upstream_response(&self, response: &mut Value) -> Vec<&'static str> {
+        let _ = sanitize_json_display_in_place(response);
         self.redactor.redact_json_in_place(response)
     }
 
@@ -528,15 +536,28 @@ where
                 if shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                up_buf.clear();
-                let n = upstream_out
-                    .read_until(b'\n', &mut up_buf)
-                    .map_err(|e| format!("upstream stdout read error: {e}"))?;
-                if n == 0 {
-                    break;
-                }
-                while matches!(up_buf.last(), Some(b'\n' | b'\r')) {
-                    up_buf.pop();
+                match read_bounded_line(&mut upstream_out, &mut up_buf, MAX_FRAME_BYTES) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(err) => {
+                        let audit_id = short_audit_id();
+                        if !gate.quiet_stderr {
+                            eprintln!("capbolt: upstream frame rejected ({audit_id}): {err}");
+                        }
+                        gate.audit.log_non_blocking(AuditEventInput {
+                            audit_id,
+                            role: gate.role.clone(),
+                            tool: "_upstream_admission".to_string(),
+                            verdict: "DENY".to_string(),
+                            rule_id: "ADMISSION_DENY".to_string(),
+                            reason: err,
+                            args_sha256: sha256_hex(""),
+                            redacted_args: json!({}),
+                            latency_us: 0,
+                            schema_hash: None,
+                        });
+                        continue;
+                    }
                 }
                 if up_buf.is_empty() {
                     continue;
@@ -652,21 +673,36 @@ where
         // Client reader loop (runs on the scope's calling thread)
         let mut line_buf = Vec::new();
         while !shutdown.load(Ordering::SeqCst) {
-            line_buf.clear();
-            let bytes_read = client_in
-                .read_until(b'\n', &mut line_buf)
-                .map_err(|e| format!("client stdin read error: {e}"))?;
-            if bytes_read == 0 {
-                break;
-            }
-            while matches!(line_buf.last(), Some(b'\n' | b'\r')) {
-                line_buf.pop();
+            match read_bounded_line(&mut client_in, &mut line_buf, MAX_FRAME_BYTES) {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(err) => {
+                    let audit_id = short_audit_id();
+                    if !gate.quiet_stderr {
+                        eprintln!("capbolt: admission denied ({audit_id}): {err}");
+                    }
+                    gate.audit.log_non_blocking(AuditEventInput {
+                        audit_id: audit_id.clone(),
+                        role: gate.role.clone(),
+                        tool: "_admission".to_string(),
+                        verdict: "DENY".to_string(),
+                        rule_id: "ADMISSION_DENY".to_string(),
+                        reason: err,
+                        args_sha256: sha256_hex(""),
+                        redacted_args: json!({}),
+                        latency_us: 0,
+                        schema_hash: None,
+                    });
+                    let mut out = client_out.lock().map_err(|_| "client_out lock poisoned")?;
+                    write_json_line(&mut *out, &jsonrpc_deny_response(Value::Null, &audit_id))?;
+                    continue;
+                }
             }
             if line_buf.is_empty() {
                 continue;
             }
 
-            let frame = match admit_frame(&line_buf) {
+            let mut frame = match admit_frame(&line_buf) {
                 Ok(v) => v,
                 Err(err) => {
                     let audit_id = short_audit_id();
@@ -717,7 +753,44 @@ where
                 continue;
             }
 
-            let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+            let method = frame
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+
+            // Reject duplicate in-flight client request IDs (prevents tools/list -> ping overwrite bypass)
+            if let Some(ref id) = maybe_id {
+                let key = id_key(id);
+                let duplicate = state
+                    .lock()
+                    .map_err(|_| "proxy state lock poisoned")?
+                    .pending_client_reqs
+                    .contains_key(&key);
+                if duplicate {
+                    let audit_id = short_audit_id();
+                    if !gate.quiet_stderr {
+                        eprintln!(
+                            "capbolt: denied duplicate in-flight request id={key} ({audit_id})"
+                        );
+                    }
+                    gate.audit.log_non_blocking(AuditEventInput {
+                        audit_id: audit_id.clone(),
+                        role: gate.role.clone(),
+                        tool: method.to_string(),
+                        verdict: "DENY".to_string(),
+                        rule_id: "DUPLICATE_REQUEST_ID".to_string(),
+                        reason: format!("duplicate in-flight JSON-RPC id={key}"),
+                        args_sha256: sha256_hex(""),
+                        redacted_args: json!({}),
+                        latency_us: 0,
+                        schema_hash: None,
+                    });
+                    let mut out = client_out.lock().map_err(|_| "client_out lock poisoned")?;
+                    write_json_line(&mut *out, &jsonrpc_deny_response(id_or_null, &audit_id))?;
+                    continue;
+                }
+            }
 
             if method == "tools/call" {
                 let params = frame.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -738,9 +811,13 @@ where
                             .get("_meta")
                             .and_then(|m| m.get("capbolt_approval"))
                             .and_then(Value::as_str)
-                    });
+                    })
+                    .map(String::from);
 
-                match gate.evaluate_tool_call(&tool_name, &args, approval_token, None) {
+                // Never leak internal approval tokens upstream
+                strip_approval_tokens(&mut frame);
+
+                match gate.evaluate_tool_call(&tool_name, &args, approval_token.as_deref(), None) {
                     GateVerdict::Allow { .. } => {}
                     GateVerdict::Deny {
                         audit_id,
@@ -793,6 +870,10 @@ where
                         }
 
                         if let Ok(mut st) = state.lock() {
+                            if let Some(ref id) = maybe_id {
+                                st.pending_client_reqs
+                                    .insert(id_key(id), "tools/call".to_string());
+                            }
                             st.active_hitl_waits += 1;
                         }
 
@@ -824,12 +905,6 @@ where
                                         latency_us: 0,
                                         schema_hash,
                                     });
-                                    if let Some(ref id) = maybe_id
-                                        && let Ok(mut st) = state_ref.lock()
-                                    {
-                                        st.pending_client_reqs
-                                            .insert(id_key(id), "tools/call".to_string());
-                                    }
                                     if let Ok(mut up_opt) = upstream_in_ref.lock()
                                         && let Some(ref mut up) = *up_opt
                                     {
@@ -837,6 +912,11 @@ where
                                     }
                                 }
                                 Err(reason) => {
+                                    if let Some(ref id) = maybe_id
+                                        && let Ok(mut st) = state_ref.lock()
+                                    {
+                                        st.pending_client_reqs.remove(&id_key(id));
+                                    }
                                     PendingApprovalStore::remove_pending(
                                         &gate.approval_dir,
                                         &challenge.challenge_id,
@@ -957,10 +1037,23 @@ fn wait_for_two_process_approval(
 
             // Re-check lockfile state in case tools/list_changed fired while waiting
             let schema_hash = gate.verify_lock_state(tool_name).map_err(|(_, r)| r)?;
+            // Re-check Layer 3 hardening (e.g., symlink swap TOCTOU during human pause)
+            if let Some(rule) = gate.policy.tools.get(tool_name) {
+                validate_tool_args(rule, args, &gate.base_dir).map_err(|e| e.to_string())?;
+            }
             return Ok(schema_hash);
         }
 
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn strip_approval_tokens(frame: &mut Value) {
+    if let Some(params) = frame.get_mut("params").and_then(Value::as_object_mut) {
+        params.remove("_capbolt_approval");
+        if let Some(meta) = params.get_mut("_meta").and_then(Value::as_object_mut) {
+            meta.remove("capbolt_approval");
+        }
     }
 }
 

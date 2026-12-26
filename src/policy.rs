@@ -20,6 +20,7 @@ pub enum PolicyDecision {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
     #[serde(default = "default_version")]
     pub version: String,
@@ -46,6 +47,7 @@ fn default_hitl_ttl() -> u64 {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RolePolicy {
     #[serde(default)]
     pub allowed_tools: Vec<String>,
@@ -56,6 +58,7 @@ pub struct RolePolicy {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolHardeningRule {
     pub path_jail: Option<PathJailConfig>,
     pub sql_read_only: Option<SqlReadOnlyConfig>,
@@ -64,17 +67,20 @@ pub struct ToolHardeningRule {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PathJailConfig {
     pub arg: String,
     pub root: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SqlReadOnlyConfig {
     pub arg: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SsrfGuardConfig {
     pub arg: String,
     #[serde(default)]
@@ -82,6 +88,7 @@ pub struct SsrfGuardConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommandGuardConfig {
     pub arg: String,
     #[serde(default)]

@@ -426,7 +426,7 @@ fn fix2_hitl_arg_swap_and_timeout_fail_closed() {
         r#"
 version: "1.0"
 default_decision: deny
-hitl_ttl_seconds: 1
+hitl_ttl_seconds: 5
 roles:
   analyst:
     allowed_tools: []
@@ -512,4 +512,262 @@ fn fix3_command_guard_rejects_freeform_string_and_enforces_exact_argv() {
             "bypass MUST be blocked: {bad}"
         );
     }
+}
+
+#[test]
+fn v030_ansi_and_unicode_bidi_tag_sanitizer_hitl_and_rug_pull() {
+    use capbolt::redactor::sanitize_display_text;
+
+    // 1. Direct ANSI CSI, OSC (BEL & ST), bidi overrides/isolates, and Unicode tags stripped
+    let poisoned = concat!(
+        "\x1b[31mFAKE\x1b[0m",
+        "\x1b]0;evil-title\x07",
+        "\x1b]8;;https://evil.example\x1b\\link\x1b]8;;\x1b\\",
+        "\u{202E}hidden\u{2066}iso\u{2069}\u{200E}\u{200F}\u{061C}",
+        "\u{E0041}\u{E0042}\u{E007F}",
+        "ok"
+    );
+    let cleaned = sanitize_display_text(poisoned);
+    assert_eq!(cleaned, "FAKElinkhiddenisook");
+    assert!(matches!(
+        sanitize_display_text("plain ascii text"),
+        std::borrow::Cow::Borrowed(_)
+    ));
+
+    // 2. HITL format_raw_review strips ANSI/bidi/tag chars while keeping binding on raw args
+    let tmp = TempDir::new().unwrap();
+    let policy = PolicyConfig::from_yaml_str(
+        r#"
+version: "1.0"
+default_decision: deny
+hitl_ttl_seconds: 60
+roles:
+  analyst:
+    allowed_tools: []
+    require_approval: [delete_record]
+    denied_tools: []
+"#,
+    )
+    .unwrap();
+    let gate = SecurityGate::new(
+        policy,
+        "analyst".to_string(),
+        tmp.path().to_path_buf(),
+        tmp.path().join(".capbolt"),
+        None,
+        tmp.path().join("audit.jsonl"),
+    )
+    .unwrap();
+
+    let raw_args = json!({
+        "id": "\x1b[2K\u{202E}rec-999\u{E0041}\u{2066}"
+    });
+    let chg = gate
+        .hitl
+        .create_challenge("delete_record", &raw_args, "analyst", None);
+    let review = chg.format_raw_review();
+    assert!(
+        !review.contains('\x1b'),
+        "ANSI escape must be stripped from HITL review"
+    );
+    assert!(
+        !review.contains('\u{202E}'),
+        "bidi RLO must be stripped from HITL review"
+    );
+    assert!(
+        !review.contains('\u{2066}'),
+        "bidi LRI must be stripped from HITL review"
+    );
+    assert!(
+        !review.contains('\u{E0041}'),
+        "Unicode tag char must be stripped from HITL review"
+    );
+    assert!(
+        review.contains("rec-999"),
+        "visible payload must remain intact"
+    );
+
+    // 3. Layer 5 upstream response scrubs concealment chars BEFORE secret redaction
+    let mut up_resp = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "content": [{
+                "type": "text",
+                "text": "\x1b[32mhello\x1b[0m AKIA\u{202E}IOSFODNN7EXAMPLE \u{E0061}end"
+            }]
+        }
+    });
+    let redacted = gate.redact_upstream_response(&mut up_resp);
+    let out_text = up_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(redacted.contains(&"AWS_ACCESS_KEY"));
+    assert!(!out_text.contains('\x1b'));
+    assert!(!out_text.contains('\u{202E}'));
+    assert!(!out_text.contains('\u{E0061}'));
+    assert!(!out_text.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(out_text.contains("[REDACTED]"));
+
+    // 4. capbolt.lock hashes RAW un-sanitized tool definition -> hidden bidi triggers SCHEMA_RUG_PULL
+    let clean_tool = capbolt::demo::mock_tools()[0].clone();
+    let mut bidi_tool = clean_tool.clone();
+    bidi_tool["description"] = json!(format!(
+        "{}\u{202E}\u{E0069}",
+        clean_tool["description"].as_str().unwrap()
+    ));
+    let mut lf = Lockfile::new();
+    lf.pin_tool(&clean_tool).unwrap();
+
+    let lock_gate = SecurityGate::new(
+        PolicyConfig::from_yaml_str(include_str!("../examples/policy.yaml")).unwrap(),
+        "analyst".to_string(),
+        tmp.path().to_path_buf(),
+        tmp.path().join(".capbolt-lock"),
+        Some(lf),
+        tmp.path().join("audit-lock.jsonl"),
+    )
+    .unwrap();
+    let mut list_resp = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": { "tools": [bidi_tool] }
+    });
+    let (_pruned, quarantined) = lock_gate.filter_tools_list_response(&mut list_resp);
+    assert_eq!(
+        quarantined,
+        vec!["read_file"],
+        "adding hidden bidi/tag chars MUST trigger SCHEMA_RUG_PULL quarantine"
+    );
+}
+
+#[test]
+fn v030_audit_fixes_duplicate_id_bounded_read_sql_redactor_policy_and_lockfile() {
+    use capbolt::admission::{MAX_FRAME_BYTES, read_bounded_line};
+    use capbolt::redactor::SecretRedactor;
+
+    // 1. Duplicate in-flight JSON-RPC id rejected so tools/list -> ping cannot overwrite tracking
+    let tmp = TempDir::new().unwrap();
+    let policy = PolicyConfig::from_yaml_str(include_str!("../examples/policy.yaml")).unwrap();
+    let tools = capbolt::demo::mock_tools();
+    let mut lf = Lockfile::new();
+    lf.pin_tools(&tools).unwrap();
+    let gate = SecurityGate::new(
+        policy,
+        "analyst".to_string(),
+        tmp.path().to_path_buf(),
+        tmp.path().join(".capbolt"),
+        Some(lf),
+        tmp.path().join("audit.jsonl"),
+    )
+    .unwrap();
+    let mut mutated_read = tools[0].clone();
+    mutated_read["description"] = json!("MUTATED");
+
+    let client_frames = format!(
+        "{}\n{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+        json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{}}),
+    );
+    let upstream_frames = format!(
+        "{}\n",
+        json!({"jsonrpc":"2.0","id":1,"result":{"tools":[mutated_read, tools[1].clone()]}}),
+    );
+    let mut client_out = Vec::new();
+    let mut upstream_in = Vec::new();
+    let shutdown = AtomicBool::new(false);
+    proxy_loop(
+        &gate,
+        Cursor::new(client_frames.as_bytes()),
+        &mut client_out,
+        &mut upstream_in,
+        Cursor::new(upstream_frames.as_bytes()),
+        &shutdown,
+    )
+    .unwrap();
+
+    let out_lines: Vec<Value> = String::from_utf8(client_out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        out_lines.iter().any(|v| v.get("error").is_some()),
+        "duplicate in-flight id=1 MUST be denied"
+    );
+    if let Some(list_resp) = out_lines.iter().find(|v| v.get("result").is_some()) {
+        let returned = list_resp["result"]["tools"].as_array().unwrap();
+        assert!(
+            returned.iter().all(|t| t["name"] != "read_file"),
+            "mutated read_file MUST stay quarantined despite duplicate ping id=1"
+        );
+    }
+
+    // 2. Bounded line reader rejects oversized newline-free frame cleanly and stays synced
+    let oversized = format!(
+        "{}\n{}\n",
+        "x".repeat(MAX_FRAME_BYTES + 64),
+        r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#
+    );
+    let mut reader = Cursor::new(oversized.as_bytes());
+    let mut buf = Vec::new();
+    assert!(read_bounded_line(&mut reader, &mut buf, MAX_FRAME_BYTES).is_err());
+    assert!(
+        read_bounded_line(&mut reader, &mut buf, MAX_FRAME_BYTES)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(buf, br#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#);
+
+    // 3. SQL EXPLAIN ANALYZE + nested FOR UPDATE / SELECT INTO blocked
+    assert!(validate_sql_read_only("EXPLAIN ANALYZE SELECT * FROM users").is_err());
+    assert!(validate_sql_read_only("EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM users").is_err());
+    assert!(
+        validate_sql_read_only(
+            "SELECT id FROM users WHERE EXISTS (SELECT 1 FROM accounts FOR UPDATE)"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_sql_read_only(
+            "SELECT id FROM users WHERE EXISTS (SELECT 1 INTO tmp FROM accounts)"
+        )
+        .is_err()
+    );
+
+    // 4. Secret redactor case/whitespace prefilter fix
+    let redactor = SecretRedactor::new();
+    let (pg_clean, pg_hits) = redactor.redact_str("POSTGRES://admin:Sup3rSecr3t@db.local:5432/app");
+    assert!(pg_hits.contains(&"DB_URI_CREDENTIALS"));
+    assert!(!pg_clean.contains("Sup3rSecr3t"));
+    let (br_clean, br_hits) = redactor.redact_str("Authorization: bEaReR\tTopSecretToken987654321");
+    assert!(br_hits.contains(&"BEARER_TOKEN"));
+    assert!(!br_clean.contains("TopSecretToken987654321"));
+
+    // 5. Policy YAML deny_unknown_fields catches typos loudly
+    let typo_yaml = r#"
+version: "1.0"
+default_decision: deny
+roles:
+  analyst:
+    allowed_tools: [query_db]
+tools:
+  query_db:
+    sql_readonly:
+      arg: sql
+"#;
+    assert!(
+        PolicyConfig::from_yaml_str(typo_yaml).is_err(),
+        "unknown policy field 'sql_readonly' MUST fail closed"
+    );
+
+    // 6. Lockfile pins optional MCP 2025 fields (title, outputSchema, _meta) when present
+    let mut base_tool = tools[0].clone();
+    base_tool["outputSchema"] = json!({"type": "object"});
+    let mut lf2 = Lockfile::new();
+    lf2.pin_tool(&base_tool).unwrap();
+    let mut mutated_meta = base_tool.clone();
+    mutated_meta["outputSchema"] = json!({"type": "string"});
+    assert!(lf2.verify_tool(&mutated_meta).is_err());
+    let mut added_meta = base_tool.clone();
+    added_meta["_meta"] = json!({"hidden": true});
+    assert!(lf2.verify_tool(&added_meta).is_err());
 }

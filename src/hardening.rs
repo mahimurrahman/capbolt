@@ -298,12 +298,28 @@ pub fn validate_sql_read_only(sql: &str) -> Result<(), HardeningError> {
 
     match &statements[0] {
         Statement::Query(query) => validate_query_ast(query),
-        Statement::Explain { statement, .. } => match statement.as_ref() {
-            Statement::Query(query) => validate_query_ast(query),
-            other => Err(HardeningError::SqlViolation(format!(
-                "EXPLAIN on non-SELECT statement is forbidden: {other}"
-            ))),
-        },
+        Statement::Explain {
+            analyze,
+            options,
+            statement,
+            ..
+        } => {
+            let has_analyze_opt = options.as_ref().is_some_and(|opts| {
+                opts.iter()
+                    .any(|o| o.name.value.eq_ignore_ascii_case("analyze"))
+            });
+            if *analyze || has_analyze_opt {
+                return Err(HardeningError::SqlViolation(
+                    "EXPLAIN ANALYZE is forbidden in read-only mode".into(),
+                ));
+            }
+            match statement.as_ref() {
+                Statement::Query(query) => validate_query_ast(query),
+                other => Err(HardeningError::SqlViolation(format!(
+                    "EXPLAIN on non-SELECT statement is forbidden: {other}"
+                ))),
+            }
+        }
         other => Err(HardeningError::SqlViolation(format!(
             "non-read-only SQL statement is forbidden: {other}"
         ))),
@@ -414,6 +430,37 @@ struct SqlAllowlistVisitor {
 
 impl Visitor for SqlAllowlistVisitor {
     type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        if !query.locks.is_empty() {
+            self.violation =
+                Some("locking clauses (FOR UPDATE/SHARE) are forbidden in read-only mode".into());
+            return ControlFlow::Break(());
+        }
+        if !matches!(
+            query.body.as_ref(),
+            SetExpr::Select(_)
+                | SetExpr::Query(_)
+                | SetExpr::SetOperation { .. }
+                | SetExpr::Values(_)
+                | SetExpr::Table(_)
+        ) {
+            self.violation = Some(format!(
+                "non-SELECT set expression is forbidden (writable CTE / DML): {}",
+                query.body
+            ));
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &sqlparser::ast::Select) -> ControlFlow<Self::Break> {
+        if select.into.is_some() {
+            self.violation = Some("SELECT INTO is forbidden in read-only mode".into());
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
         if let Expr::Function(func) = expr {

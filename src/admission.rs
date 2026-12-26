@@ -71,6 +71,61 @@ pub fn admit_frame(raw: &[u8]) -> Result<Value, AdmissionError> {
     serde_json::from_slice(raw).map_err(|e| AdmissionError::MalformedJson(e.to_string()))
 }
 
+/// Read a single newline-delimited frame capped at `max_bytes` before parsing.
+///
+/// Returns:
+/// - `Ok(Some(bytes_read))` when a line (possibly empty after trimming CR/LF) was read within cap.
+/// - `Ok(None)` on clean EOF with no bytes read.
+/// - `Err(AdmissionError::FrameTooLarge { .. })` after draining through the next newline so the
+///   stream stays synchronized without buffering unbounded memory.
+pub fn read_bounded_line<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<Option<usize>, String> {
+    use std::io::{BufRead, Read};
+
+    buf.clear();
+    let limit = (max_bytes as u64).saturating_add(2);
+    let n = (&mut *reader)
+        .take(limit)
+        .read_until(b'\n', buf)
+        .map_err(|e| format!("frame read error: {e}"))?;
+    if n == 0 {
+        return Ok(None);
+    }
+
+    let ended_with_nl = buf.ends_with(b"\n");
+    if !ended_with_nl && buf.len() as u64 >= limit {
+        // Drain strictly through the next newline without consuming bytes from the following frame
+        loop {
+            let avail = reader
+                .fill_buf()
+                .map_err(|e| format!("frame drain error: {e}"))?;
+            if avail.is_empty() {
+                break;
+            }
+            if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                reader.consume(pos + 1);
+                break;
+            }
+            let len = avail.len();
+            reader.consume(len);
+        }
+        buf.clear();
+        return Err(AdmissionError::FrameTooLarge {
+            size: max_bytes + 1,
+            limit: max_bytes,
+        }
+        .to_string());
+    }
+
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    Ok(Some(n))
+}
+
 struct RawJsonScanner<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -314,12 +369,23 @@ impl<'a> RawJsonScanner<'a> {
                     ));
                 }
                 _ => {
-                    // Decode valid UTF-8 sequence starting at self.pos
-                    let rest = &self.bytes[self.pos..];
-                    let s = std::str::from_utf8(rest).map_err(|_| {
-                        AdmissionError::MalformedJson("invalid UTF-8 in JSON string".to_string())
-                    })?;
-                    let ch = s.chars().next().ok_or_else(|| {
+                    // Decode valid UTF-8 scalar starting at self.pos without rescanning the tail
+                    let end = (self.pos + 4).min(self.bytes.len());
+                    let slice = &self.bytes[self.pos..end];
+                    let ch = match std::str::from_utf8(slice) {
+                        Ok(s) => s.chars().next(),
+                        Err(e) if e.valid_up_to() > 0 => {
+                            std::str::from_utf8(&slice[..e.valid_up_to()])
+                                .ok()
+                                .and_then(|s| s.chars().next())
+                        }
+                        Err(_) => {
+                            return Err(AdmissionError::MalformedJson(
+                                "invalid UTF-8 in JSON string".to_string(),
+                            ));
+                        }
+                    }
+                    .ok_or_else(|| {
                         AdmissionError::MalformedJson("unexpected EOF in string".to_string())
                     })?;
                     out.push(ch);
