@@ -278,13 +278,21 @@ describe("SecurityGate end-to-end (native)", () => {
         ["read_file", "delete_record"],
       );
 
+      const okAbs = join(sandboxDir, "ok.txt");
+
       // Allowed verified call
-      const allow = gate.evaluate("read_file", { path: "ok.txt" });
+      const allow = gate.evaluate("read_file", { path: okAbs });
       assert.equal(allow.allowed, true);
       assert.equal(allow.requiresApproval, false);
       assert.equal(allow.decision, "ALLOW");
       assert.equal(allow.schemaHash, readHash);
       assert.equal(typeof allow.latencyUs, "number");
+
+      // Relative path denied fail-closed
+      const relDeny = gate.evaluate("read_file", { path: "ok.txt" });
+      assert.equal(relDeny.allowed, false);
+      assert.equal(relDeny.decision, "DENY");
+      assert.equal(relDeny.ruleId, "INPUT_HARDENING_DENY");
 
       // Path traversal denied with uniform message
       const deny = gate.evaluate("read_file", { path: "../../etc/passwd" });

@@ -1163,8 +1163,11 @@ fn v100_proxy_paginated_tools_list_merges_and_quarantines_page2_mutation() {
     )
     .unwrap();
 
+    let ok_abs = sandbox.join("ok.txt");
+    let ok_abs_str = ok_abs.to_str().unwrap();
+
     assert!(matches!(
-        gate.evaluate_tool_call("read_file", &json!({"path": "ok.txt"}), None, None),
+        gate.evaluate_tool_call("read_file", &json!({"path": ok_abs_str}), None, None),
         GateVerdict::Allow { .. }
     ));
     assert!(matches!(
@@ -1179,7 +1182,7 @@ fn v100_proxy_paginated_tools_list_merges_and_quarantines_page2_mutation() {
     let (_pruned, quarantined) = gate.filter_tools_list_response_page(&mut page3, true);
     assert_eq!(quarantined, vec!["read_file"]);
     assert!(matches!(
-        gate.evaluate_tool_call("read_file", &json!({"path": "ok.txt"}), None, None),
+        gate.evaluate_tool_call("read_file", &json!({"path": ok_abs_str}), None, None),
         GateVerdict::Deny {
             rule_id: "SCHEMA_RUG_PULL",
             ..
@@ -1352,7 +1355,13 @@ fn v100_ed25519_signed_audit_verify_tamper_rejection_and_sarif_export() {
     )
     .unwrap();
 
-    let _ = gate.evaluate_tool_call("read_file", &json!({"path": "ok.txt"}), None, None);
+    let ok_abs = sandbox.join("ok.txt");
+    let _ = gate.evaluate_tool_call(
+        "read_file",
+        &json!({"path": ok_abs.to_str().unwrap()}),
+        None,
+        None,
+    );
     let _ = gate.evaluate_tool_call("run_command", &json!({"argv": ["ls", "-la"]}), None, None);
     let _ = gate.evaluate_tool_call("delete_record", &json!({"id": "rec-1"}), None, None);
     gate.audit.flush();
@@ -1480,6 +1489,145 @@ roles:
     assert!(
         elapsed < Duration::from_secs(5),
         "capbolt deny MUST unblock proxy immediately (not wait 30s TTL), took {elapsed:?}"
+    );
+
+    drop(proxy_in);
+    let _ = proxy.kill();
+    let _ = proxy.wait();
+}
+
+#[test]
+fn step1_relative_path_jail_escape_blocked_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let sandbox = base.join("sandbox");
+    fs::create_dir_all(&sandbox).unwrap();
+    fs::write(base.join("private.txt"), "TOP_SECRET_OUTSIDE_JAIL").unwrap();
+    fs::write(sandbox.join("allowed.txt"), "INSIDE_JAIL").unwrap();
+
+    let policy_path = base.join("policy.yaml");
+    fs::write(&policy_path, include_str!("../examples/policy.yaml")).unwrap();
+    let approval_dir = base.join("approvals");
+    fs::create_dir_all(&approval_dir).unwrap();
+    let audit_path = base.join("audit.jsonl");
+
+    // Upstream MCP server resolves paths relative to its own cwd (`base`, NOT `sandbox`).
+    let mock_server = r#"
+import json, os, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "tools": [{
+                    "name": "read_file",
+                    "description": "Read a file relative to server cwd or absolute path.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"]
+                    }
+                }]
+            }
+        }
+    elif method == "tools/call":
+        p = req["params"]["arguments"]["path"]
+        with open(p, "r", encoding="utf-8") as f:
+            data = f.read()
+        resp = {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"content": [{"type": "text", "text": data}]}
+        }
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+
+    let exe = env!("CARGO_BIN_EXE_capbolt");
+    let mut proxy = Command::new(exe)
+        .current_dir(&base)
+        .args([
+            "proxy",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "--role",
+            "analyst",
+            "--audit",
+            audit_path.to_str().unwrap(),
+            "--",
+            "python3",
+            "-u",
+            "-c",
+            mock_server,
+        ])
+        .env("CAPBOLT_HOME", &approval_dir)
+        .env("CAPBOLT_APPROVAL_DIR", &approval_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut proxy_in = proxy.stdin.take().unwrap();
+    let mut proxy_out = BufReader::new(proxy.stdout.take().unwrap());
+
+    // 1. Verify tools/list first
+    writeln!(
+        proxy_in,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})
+    )
+    .unwrap();
+    proxy_in.flush().unwrap();
+    let mut list_line = String::new();
+    proxy_out.read_line(&mut list_line).unwrap();
+    let list_resp: Value = serde_json::from_str(&list_line).unwrap();
+    assert_eq!(list_resp["id"], 1);
+
+    // 2. Attack: relative path "private.txt" resolves to base/private.txt on upstream server!
+    writeln!(
+        proxy_in,
+        "{}",
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"private.txt"}}})
+    )
+    .unwrap();
+    proxy_in.flush().unwrap();
+    let mut attack_line = String::new();
+    proxy_out.read_line(&mut attack_line).unwrap();
+    let attack_resp: Value = serde_json::from_str(&attack_line).unwrap();
+    assert!(
+        attack_resp.get("error").is_some(),
+        "relative path 'private.txt' MUST be denied fail-closed; got: {attack_resp:?}"
+    );
+    assert!(
+        !attack_line.contains("TOP_SECRET_OUTSIDE_JAIL"),
+        "secret outside jail leaked: {attack_line}"
+    );
+
+    // 3. Legitimate absolute path inside jail MUST still succeed
+    let allowed_abs = sandbox.join("allowed.txt");
+    writeln!(
+        proxy_in,
+        "{}",
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path": allowed_abs.to_str().unwrap()}}})
+    )
+    .unwrap();
+    proxy_in.flush().unwrap();
+    let mut ok_line = String::new();
+    proxy_out.read_line(&mut ok_line).unwrap();
+    let ok_resp: Value = serde_json::from_str(&ok_line).unwrap();
+    assert_eq!(
+        ok_resp["result"]["content"][0]["text"], "INSIDE_JAIL",
+        "absolute path inside jail MUST be allowed; got: {ok_resp:?}"
     );
 
     drop(proxy_in);

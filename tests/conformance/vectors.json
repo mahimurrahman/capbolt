@@ -49,7 +49,7 @@
       "name": "rbac_guest_allow_read",
       "role": "guest",
       "tool": "read_file",
-      "args_json": "{\"path\":\"readme.txt\"}",
+      "args_json": "{\"path\":\"/sandbox/readme.txt\"}",
       "expect_verdict": "ALLOW",
       "expect_rule_id": "RBAC_ALLOW",
       "expect_layer": "L2_POLICY"
@@ -67,7 +67,7 @@
       "name": "rbac_unknown_role_deny",
       "role": "superroot",
       "tool": "read_file",
-      "args_json": "{\"path\":\"readme.txt\"}",
+      "args_json": "{\"path\":\"/sandbox/readme.txt\"}",
       "expect_verdict": "DENY",
       "expect_rule_id": "UNKNOWN_ROLE",
       "expect_layer": "L2_POLICY"
@@ -94,7 +94,7 @@
       "name": "lock_pin_match_allow",
       "role": "guest",
       "tool": "read_file",
-      "args_json": "{\"path\":\"docs/guide.md\"}",
+      "args_json": "{\"path\":\"/sandbox/docs/guide.md\"}",
       "lock_json": "{\"version\": \"1.0\", \"algorithm\": \"sha256-jcs\", \"pins\": {\"read_file\": \"87e566c7af73fffd253ae0adf68c90b3bfb0451d4e52c6dec691a94d98269817\", \"query_db\": \"46a483d3688f99ee7b1b08ff98493faead207d0729f85081ad967e481ff64c64\", \"run_command\": \"6ca3b56c009ccfb244e6fc58c80749c71ff6a9b4f34b0f8639d060c1952a2005\", \"delete_record\": \"b6583e1ddce9a3344b916018be2b2ae4b2488e156ba7bd00b99cc45f9b171fcb\"}}",
       "expect_verdict": "ALLOW",
       "expect_rule_id": "RBAC_ALLOW",
@@ -114,19 +114,28 @@
       "name": "admission_dup_key_args_deny",
       "role": "guest",
       "tool": "read_file",
-      "args_json": "{\"path\":\"ok.txt\",\"\\u0070ath\":\"../../.env\"}",
+      "args_json": "{\"path\":\"/sandbox/ok.txt\",\"\\u0070ath\":\"../../.env\"}",
       "expect_verdict": "DENY",
       "expect_rule_id": "ADMISSION_DENY",
       "expect_layer": "L1_ADMISSION"
     },
     {
-      "name": "path_jail_clean_relative",
+      "name": "path_jail_clean_absolute",
       "role": "guest",
       "tool": "read_file",
-      "args_json": "{\"path\":\"notes/summary.txt\"}",
+      "args_json": "{\"path\":\"/sandbox/notes/summary.txt\"}",
       "expect_verdict": "ALLOW",
       "expect_rule_id": "RBAC_ALLOW",
       "expect_layer": "L2_POLICY"
+    },
+    {
+      "name": "path_jail_relative_deny",
+      "role": "guest",
+      "tool": "read_file",
+      "args_json": "{\"path\":\"private.txt\"}",
+      "expect_verdict": "DENY",
+      "expect_rule_id": "INPUT_HARDENING_DENY",
+      "expect_layer": "L3_HARDENING"
     },
     {
       "name": "path_jail_traversal_deny",

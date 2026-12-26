@@ -235,8 +235,10 @@ def test_security_gate_from_files_audit_signing_and_sarif(tmp_path: Path) -> Non
         "delete_record",
     ]
 
+    note_abs = str(tmp_path / "sandbox" / "note.txt")
+
     # Verified tool inside sandbox is allowed.
-    ok = gate.evaluate("read_file", {"path": "note.txt"})
+    ok = gate.evaluate("read_file", {"path": note_abs})
     assert ok.allowed is True
     assert ok.requires_approval is False
     assert ok.decision == "ALLOW"
@@ -244,8 +246,13 @@ def test_security_gate_from_files_audit_signing_and_sarif(tmp_path: Path) -> Non
     assert isinstance(ok.latency_us, int)
 
     # Inline live_tool_def verification works independently of cache.
-    inline_ok = gate.evaluate("read_file", {"path": "note.txt"}, live_tool_def=_READ_FILE_TOOL)
+    inline_ok = gate.evaluate("read_file", {"path": note_abs}, live_tool_def=_READ_FILE_TOOL)
     assert inline_ok.allowed is True
+
+    # Relative path is denied fail-closed.
+    rel_deny = gate.evaluate("read_file", {"path": "note.txt"})
+    assert rel_deny.allowed is False
+    assert rel_deny.rule_id == "INPUT_HARDENING_DENY"
 
     # Path traversal is denied.
     traversal = gate.evaluate("read_file", {"path": "../../etc/passwd"})
