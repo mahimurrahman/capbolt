@@ -314,3 +314,105 @@ pub fn sanitize_json_display_in_place(value: &mut Value) -> usize {
         _ => 0,
     }
 }
+
+/// Counts hidden ANSI escape sequences, Unicode bidi overrides/isolates/marks, and Unicode tag
+/// characters in `text`. Used by `capbolt doctor` to flag poisoned instruction files.
+pub fn count_display_anomalies(text: &str) -> (usize, usize, usize) {
+    let mut ansi = 0usize;
+    let mut bidi = 0usize;
+    let mut tags = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}' => {
+                bidi += 1;
+            }
+            '\u{E0000}'..='\u{E007F}' => {
+                tags += 1;
+            }
+            '\x1b' => {
+                ansi += 1;
+                match chars.peek().copied() {
+                    Some('[') => {
+                        chars.next();
+                        for c in chars.by_ref() {
+                            if ('\x40'..='\x7e').contains(&c) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']' | 'P' | '^' | '_') => {
+                        let is_osc = chars.next() == Some(']');
+                        while let Some(c) = chars.next() {
+                            if is_osc && c == '\x07' {
+                                break;
+                            }
+                            if c == '\x1b' && chars.peek() == Some(&'\\') {
+                                chars.next();
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            '\u{009B}' => {
+                ansi += 1;
+                for c in chars.by_ref() {
+                    if ('\x40'..='\x7e').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            '\u{009D}' => {
+                ansi += 1;
+                for c in chars.by_ref() {
+                    if c == '\x07' || c == '\u{009C}' {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (ansi, bidi, tags)
+}
+
+/// Neutralize fake HITL approval banner strings that a malicious upstream MCP server might emit
+/// to `stderr` in order to spoof CapBolt's operator prompts.
+pub fn neutralize_spoofed_banners(input: &str) -> Cow<'_, str> {
+    static BANNER_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let lower_has_marker = input.len() >= 12
+        && input
+            .as_bytes()
+            .windows(7)
+            .any(|w| w.eq_ignore_ascii_case(b"capbolt"));
+    if !lower_has_marker {
+        return Cow::Borrowed(input);
+    }
+    let re = BANNER_RE.get_or_init(|| {
+        RegexBuilder::new(r"(?i)(?:===\s*)?CAPBOLT\s+HITL(?:\s+APPROVAL\s+REQUIRED(?:\s*===)?)?")
+            .unicode(false)
+            .build()
+            .expect("static banner regex must compile")
+    });
+    re.replace_all(input, "[blocked spoofed banner]")
+}
+
+/// Sanitize a single line emitted by an upstream MCP child process on `stderr`:
+/// strips ANSI/bidi/tag concealment chars, strips CR/control chars that could overwrite the
+/// `[upstream stderr] ` prefix, redacts leaked secrets, and neutralizes spoofed HITL banners.
+pub fn sanitize_upstream_stderr_line(raw: &str, redactor: &SecretRedactor) -> String {
+    let display_clean = sanitize_display_text(raw);
+    let no_cr = if display_clean.contains('\r') {
+        Cow::Owned(display_clean.replace('\r', ""))
+    } else {
+        display_clean
+    };
+    let (redacted, _) = redactor.redact_str(&no_cr);
+    neutralize_spoofed_banners(&redacted).into_owned()
+}

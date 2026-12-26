@@ -1,0 +1,44 @@
+{
+  "name": "capbolt",
+  "version": "1.0.0",
+  "description": "Deterministic zero-unsafe Rust MCP security proxy and dual-backend (native napi-rs + WASM) TypeScript SDK.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    }
+  },
+  "types": "./index.d.ts",
+  "bin": {
+    "capbolt": "./bin/capbolt.js"
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "bin/",
+    "wasm/",
+    "native/"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mahimurrahman/capbolt"
+  },
+  "keywords": [
+    "mcp",
+    "security",
+    "proxy",
+    "ai-agents",
+    "ai-sdk",
+    "wasm",
+    "napi-rs",
+    "owasp"
+  ],
+  "scripts": {
+    "test": "node --test tests/conformance.test.mjs"
+  }
+}

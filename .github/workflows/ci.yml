@@ -8,12 +8,13 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-D warnings"
 
 jobs:
   check:
     name: Format, Clippy, Docs, Test & Release Smoke
     runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-D warnings"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,6 +23,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
@@ -32,11 +34,14 @@ jobs:
       - name: Enforce clippy (-D warnings)
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Verify guideline/agent.md symbols exist in src/
+      - name: Verify guideline/agent.md symbols exist in source files
         run: python3 scripts/check-docs-symbols.py
 
-      - name: Run unit and adversarial security test suite
+      - name: Run unit, conformance, and adversarial security test suite
         run: cargo test --all-targets -- --nocapture
+
+      - name: Check capbolt-core compiles without os feature for wasm32
+        run: cargo check -p capbolt-core --no-default-features --target wasm32-unknown-unknown
 
       - name: Build release binary
         run: cargo build --release
@@ -44,8 +49,115 @@ jobs:
       - name: Smoke-test 6-attack live demo
         run: ./target/release/capbolt demo
 
+      - name: Smoke-test offline doctor scan (JSON)
+        run: ./target/release/capbolt doctor --json | python3 -m json.tool > /dev/null
+
       - name: Smoke-test latency benchmark & generate site/facts.json
         run: |
           ./target/release/capbolt bench --iterations 200 | tee /tmp/bench.txt
           python3 scripts/generate-facts.py --bench-file /tmp/bench.txt --out site/facts.json
           python3 -m json.tool site/facts.json > /dev/null
+          python3 -m json.tool site/replays.json > /dev/null
+
+  cross-platform:
+    name: Cross-Platform Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run cargo test --all-targets
+        run: cargo test --all-targets
+
+  python-sdk:
+    name: Python SDK Conformance
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "bindings/python -> target"
+
+      - name: Install maturin and pytest
+        run: python3 -m pip install --upgrade pip "maturin>=1.7,<2.0" pytest
+
+      - name: Check Python Rust binding formatting
+        run: rustfmt --edition 2024 --check bindings/python/src/lib.rs
+
+      - name: Build native extension with maturin
+        run: maturin develop --manifest-path bindings/python/Cargo.toml
+
+      - name: Run Python conformance & integration tests
+        run: pytest bindings/python/tests -v
+
+  typescript-sdk:
+    name: TypeScript / Node + WASM Conformance
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install stable Rust toolchain (with wasm32 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            bindings/node -> target
+
+      - name: Cache wasm-bindgen-cli
+        id: cache-wbg
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: ${{ runner.os }}-wasm-bindgen-0.2.131
+
+      - name: Install wasm-bindgen-cli 0.2.131
+        if: steps.cache-wbg.outputs.cache-hit != 'true'
+        run: cargo install --locked wasm-bindgen-cli --version 0.2.131
+
+      - name: Build capbolt-wasm (nodejs target)
+        run: |
+          cargo build --release -p capbolt-wasm --target wasm32-unknown-unknown
+          wasm-bindgen --target nodejs --out-dir bindings/typescript/wasm target/wasm32-unknown-unknown/release/capbolt_wasm.wasm
+
+      - name: Build native Node addon (napi-rs)
+        run: |
+          cargo build --release --manifest-path bindings/node/Cargo.toml
+          mkdir -p bindings/typescript/native
+          cp bindings/node/target/release/libcapbolt_node.so bindings/typescript/native/capbolt.node
+
+      - name: Run Node + WASM conformance tests
+        run: node --test bindings/typescript/tests/conformance.test.mjs

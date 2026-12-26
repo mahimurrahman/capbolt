@@ -1,11 +1,11 @@
 # capbolt — Human Operator Handbook
 
-> **Experimental (`v0.3.0`).** Do not rely on `capbolt` as your sole security boundary.  
-> Interactive attack replay, client setup switcher & `policy.yaml` builder: **[capbolt-web.vercel.app](https://capbolt-web.vercel.app)**.
+> **`v1.0.0` Stable.** Deterministic `stdio` MCP security proxy in pure safe Rust. Pair with OS/container sandboxing (`bwrap`, `sandbox-exec`, containers) and never rely on a single proxy as your sole security boundary.  
+> Interactive WASM replay, client setup switcher & `policy.yaml` builder: **[capbolt-web.vercel.app](https://capbolt-web.vercel.app)** · Teams hardening: **[capbolt-web.vercel.app/teams](https://capbolt-web.vercel.app/teams)**.
 
 ## Request Lifecycle
 
-Every JSON-RPC 2.0 frame crosses the concurrent bidirectional proxy (`src/proxy.rs`). Replies match by `id`; `notifications/tools/list_changed` clears verified state until a fresh filtered `tools/list` finishes.
+Every JSON-RPC 2.0 frame crosses the concurrent bidirectional proxy (`crates/capbolt-core/src/proxy.rs`). Replies match by `id`; `notifications/tools/list_changed` clears verified state until a fresh filtered `tools/list` completes (including `nextCursor` continuation pages).
 
 ```mermaid
 flowchart TD
@@ -20,60 +20,99 @@ flowchart TD
     RBAC -- Yes --> L3{"L3: Path, SQL allowlist,<br/>SSRF & exact argv pass?"}
     L3 -- No --> Deny
     L3 -- Yes --> HITL{"L4: require_approval?"}
-    HITL -- Yes --> Wait["Write pending file in CAPBOLT_APPROVAL_DIR;<br/>print ANSI/bidi-clean payload to stderr"]
+    HITL -- Yes --> Wait["Write pending file in CAPBOLT_APPROVAL_DIR;<br/>approve / deny / watch"]
     Wait --> Dec{"Valid single-use<br/>SHA-256 decision?"}
     Dec -- No --> Deny
-    Dec -- Yes --> Up["L7: Forward to Upstream MCP"]
+    Dec -- Yes --> Up["L7: Forward to Upstream MCP<br/>(env_clear + piped stderr)"]
     HITL -- No --> Up
-    Up --> L5["L5: Scrub secrets & ANSI/bidi chars"]
-    L5 --> L6["L6: Append SHA-256 audit.jsonl"]
+    Up --> L5["L5: Scrub secrets, ANSI/bidi & spoofed banners"]
+    L5 --> L6["L6: Append SHA-256 + Ed25519 audit.jsonl"]
     L6 --> Out["Return id-matched response"]
 ```
 
 ## Operator Playbooks
 
-### 1. Pin Upstream Tools
+### 1. Audit Posture Offline (`doctor`)
+
+```bash
+capbolt doctor                         # human-readable posture scan
+capbolt doctor --dir . --audit audit.jsonl --json --strict
+capbolt doctor --sarif > doctor.sarif  # CI / GitHub Code Scanning
+```
+
+Scans MCP client configs for unwrapped servers and plaintext secrets, checks instruction files for hidden Unicode/bidi characters, checks `CAPBOLT_APPROVAL_DIR` isolation and permissions, checks kill-switch state and Ed25519 keys, and verifies `audit.jsonl` if passed. `--strict` exits non-zero on high or critical findings.
+
+### 2. Auto-Wrap Clients (`init --auto`)
+
+```bash
+capbolt init --auto --policy policy.yaml --role analyst --lock capbolt.lock --audit audit.jsonl
+capbolt unwrap --client claude-desktop # restore original config backup
+```
+
+Discovers existing configs for Claude Desktop, Claude Code (including `projects.<path>.mcpServers`), Cursor, and VS Code, writes atomic backups, and rewrites entries with absolute `capbolt`, policy, lockfile, and audit paths.
+
+### 3. Pin Upstream Tools (`lock` Handshake)
 
 ```bash
 capbolt lock --out capbolt.lock -- npx -y @modelcontextprotocol/server-filesystem ./sandbox
 ```
 
-Skips early server notifications/logs and matches the `tools/list` reply by `id`. Tool definitions (including optional `title`, `outputSchema`, `icons`, `execution`, `_meta`) are hashed **raw** (un-sanitized) so inserting hidden bidi or ANSI characters triggers quarantine.
+Performs the full MCP handshake (`initialize` → `notifications/initialized` → paginated `tools/list` via `nextCursor`, capped at 64 pages with cycle detection and timeout; falls back cleanly if an upstream errors on `initialize`). Tool definitions — including optional `title`, `outputSchema`, `icons`, `execution`, and `_meta` — are hashed **raw** (un-sanitized) so hidden bidi or ANSI mutations trigger quarantine, including on continuation pages.
 
-### 2. Exact `allowed_argv` & Read-Only SQL
+### 4. Isolate Environment & Upstream `stderr` (`env_allowlist`)
+
+By default, upstream subprocesses start with `cmd.env_clear()` and receive only safe OS runtime variables (`PATH`, `HOME`, `LANG`, `TMPDIR`, etc.). Secrets like `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `AWS_*`, `GITHUB_TOKEN`, `DATABASE_URL`, and `CAPBOLT_SIGNING_KEY` are stripped unless explicitly allowlisted in `policy.yaml`:
+
+```yaml
+env_allowlist:
+  - DATABASE_URL
+```
+
+Upstream `stderr` is piped through a bounded sanitizer that removes ANSI/bidi escapes, neutralizes spoofed banners, redacts secrets, and prefixes every line with `[upstream stderr] `.
+
+### 5. Exact `allowed_argv` & Read-Only SQL
 
 - **`command_guard`:** Exact `allowed_argv` string arrays only; free-form command strings and `/` or `\` in `argv[0]` are rejected.
 - **`sql_read_only`:** Single-statement read-only queries using `ALLOWED_SQL_FUNCTIONS` only; `FROM` table functions (e.g., `pg_ls_dir`), `EXPLAIN ANALYZE`, nested `FOR UPDATE` / `SELECT INTO`, and mutating/sequence calls (`setval`, `nextval`) are blocked. **Always connect upstream with a read-only database user.**
 
-### 3. Two-Process HITL Approvals
+### 6. Two-Process HITL Approvals (`approve`, `deny`, `watch`)
 
-Point `CAPBOLT_APPROVAL_DIR` at a directory the **agent process cannot write to** (otherwise an agent with shell access can approve its own requests):
+Point `CAPBOLT_APPROVAL_DIR` at a directory the **agent process cannot write to**:
 
 ```bash
 # Terminal 1 (proxy)
 CAPBOLT_APPROVAL_DIR=/secure/approvals capbolt proxy \
   --policy examples/policy.yaml --role analyst --lock capbolt.lock -- <upstream>
 
-# Terminal 2 (human operator approves exact raw payload)
-CAPBOLT_APPROVAL_DIR=/secure/approvals capbolt approve chg-xxxxxxxxxxxx
+# Terminal 2 (interactive queue)
+CAPBOLT_APPROVAL_DIR=/secure/approvals capbolt watch
+CAPBOLT_APPROVAL_DIR=/secure/approvals capbolt watch --once
+
+# Or targeted commands
+CAPBOLT_APPROVAL_DIR=/secure/approvals capbolt approve chg-xxxxxxxxxxxx         # interactive TTY confirmation
+CAPBOLT_APPROVAL_DIR=/secure/approvals capbolt approve chg-xxxxxxxxxxxx --yes   # required for non-TTY stdin
+CAPBOLT_APPROVAL_DIR=/secure/approvals capbolt deny chg-xxxxxxxxxxxx
 ```
 
-- Display output on `stderr` strips ANSI CSI/OSC escapes, Unicode bidi overrides/isolates, and Unicode tag chars to stop concealed-argument tricks.
-- Files are written atomically (`0600` on Unix), bound to `sha256(tool_name || ":" || sha256(jcs(args)) || ":" || role || ":" || expires_at || ":" || nonce)`, and consumed once via atomic rename-and-remove.
+Files are written atomically (`0600` on Unix), bound to `sha256(tool_name || ":" || sha256(jcs(args)) || ":" || role || ":" || expires_at || ":" || nonce)`, reviewed with ANSI/bidi-sanitized raw output, and consumed once.
 
-### 4. Kill Switch & Audit Verification
+### 7. Ed25519 Signed Audit Receipts, SARIF 2.1.0 & Kill Switch
 
 ```bash
-capbolt kill --on
-capbolt audit verify audit.jsonl
-capbolt kill --off
+capbolt keygen --out-dir /secure/keys                         # ed25519.key (0600) + ed25519.pub
+CAPBOLT_SIGNING_KEY=/secure/keys/ed25519.key capbolt proxy --policy policy.yaml --audit audit.jsonl -- <upstream>
+capbolt audit verify audit.jsonl --pubkey /secure/keys/ed25519.pub
+capbolt audit sarif audit.jsonl --out capbolt.sarif
+capbolt kill --on && capbolt kill --off
 ```
 
-## Known Limits
+Every `audit.jsonl` line links into the SHA-256 hash chain and carries `signer_key_id` + detached Ed25519 `signature`. `audit sarif` exports `DENY`, `QUARANTINE`, and `REQUIRE_APPROVAL` events as SARIF 2.1.0 JSON for GitHub Security or SIEM ingestion.
 
-- Experimental pre-1.0 software (`v0.3.0`).
-- Isolate `CAPBOLT_APPROVAL_DIR` from agent write access.
-- SQL AST filtering requires a read-only database user.
-- Exact `allowed_argv` arrays only (no free-form shell strings).
-- `stdio` only (no HTTP/SSE); SSRF checks do not block DNS rebinding.
+## Honest Limits
+
+- `stdio` transport only (no HTTP/SSE server).
+- OS/container sandboxing (`bwrap`, `sandbox-exec`, seccomp, containers) is operator-managed.
+- Isolate `CAPBOLT_APPROVAL_DIR` and `ed25519.key` from agent write access.
+- SQL AST filtering requires a **read-only database user**.
+- Exact `allowed_argv` arrays only; SSRF checks do not block DNS rebinding or TLS MITM.
 - Secret redaction is pattern-based, not DLP-complete.

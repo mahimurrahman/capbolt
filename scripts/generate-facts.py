@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate site/facts.json from Cargo.toml, src/, tests/, and measured benchmark output."""
+"""Generate site/facts.json and site/replays.json from Cargo.toml, crates/, tests/, and measured benchmark output."""
 
 import argparse
 import datetime
@@ -17,10 +17,12 @@ def read_cargo_meta() -> dict:
     with open(os.path.join(ROOT, "Cargo.toml"), "r", encoding="utf-8") as f:
         text = f.read()
 
+    pkg_section = text.split("[package]", 1)[1].split("\n[", 1)[0] if "[package]" in text else text
+
     def get(key: str) -> str:
-        m = re.search(rf'^{key}\s*=\s*"([^"]+)"', text, re.M)
+        m = re.search(rf'^{key}\s*=\s*"([^"]+)"', pkg_section, re.M)
         if not m:
-            raise RuntimeError(f"missing {key} in Cargo.toml")
+            raise RuntimeError(f"missing {key} in Cargo.toml [package]")
         return m.group(1)
 
     return {
@@ -33,7 +35,7 @@ def read_cargo_meta() -> dict:
     }
 
 
-def list_tests() -> list[dict]:
+def list_tests() -> tuple[list[dict], int]:
     tests = []
     tests_dir = os.path.join(ROOT, "tests")
     for fname in sorted(os.listdir(tests_dir)):
@@ -44,7 +46,17 @@ def list_tests() -> list[dict]:
             txt = f.read()
         for m in re.finditer(r"#\[test\]\s+fn\s+([A-Za-z0-9_]+)\s*\(", txt):
             tests.append({"file": f"tests/{fname}", "name": m.group(1)})
-    return tests
+
+    conformance_vector_count = 0
+    vectors_path = os.path.join(tests_dir, "conformance", "vectors.json")
+    if os.path.isfile(vectors_path):
+        with open(vectors_path, "r", encoding="utf-8") as f:
+            vectors = json.load(f)
+        for val in vectors.values():
+            if isinstance(val, list):
+                conformance_vector_count += len(val)
+
+    return tests, conformance_vector_count
 
 
 def parse_bench(bench_text: str) -> dict:
@@ -357,7 +369,7 @@ def main() -> int:
 
     meta = read_cargo_meta()
     tag = f"v{meta['version']}"
-    tests = list_tests()
+    tests, conformance_vector_count = list_tests()
 
     bench = {}
     if args.bench_file and os.path.isfile(args.bench_file):
@@ -366,13 +378,14 @@ def main() -> int:
 
     bin_path = os.path.join(ROOT, "target", "release", "capbolt")
     binary_bytes = os.path.getsize(bin_path) if os.path.isfile(bin_path) else None
+    download_base = f"{meta['repository']}/releases/download/{tag}"
 
     facts = {
         "schema_version": 1,
         "name": meta["name"],
         "version": meta["version"],
         "tag": tag,
-        "status": "experimental",
+        "status": "stable",
         "headline_claim": "A changed MCP tool never runs.",
         "license": meta["license"],
         "edition": meta["edition"],
@@ -381,54 +394,134 @@ def main() -> int:
         "source_commit": git_sha(),
         "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "release_url": f"{meta['repository']}/releases/tag/{tag}",
-        "download_base_url": f"{meta['repository']}/releases/download/{tag}",
+        "download_base_url": download_base,
         "binary_bytes": binary_bytes,
         "unsafe_code": "forbidden (#![forbid(unsafe_code)])",
         "test_count": len(tests),
+        "conformance_vector_count": conformance_vector_count,
         "tests": tests,
         "benchmarks": bench,
+        "sdks": {
+            "rust": {
+                "package": "capbolt",
+                "install": "cargo add capbolt",
+                "cli_install": "cargo install capbolt",
+                "path": "crates/capbolt-core",
+                "note": "Zero-unsafe pure-Rust crate (`#![forbid(unsafe_code)]`) and CLI binary; `--no-default-features` compiles for `wasm32-unknown-unknown`.",
+            },
+            "python": {
+                "package": "capbolt",
+                "install": "pip install capbolt",
+                "cli_install": "uvx capbolt",
+                "path": "bindings/python",
+                "note": "Native PyO3/maturin extension backed by `capbolt-core` with sync/async `@gate.guard_tool` and `mcp_stdio_params`.",
+            },
+            "typescript": {
+                "package": "capbolt",
+                "install": "npm install capbolt",
+                "cli_install": "npx capbolt",
+                "path": "bindings/typescript",
+                "note": "Zero-runtime-dependency ESM package using native `napi-rs` on Node/Bun with automatic WASM fallback on Edge/Workers; includes `guardAiSdkTools` and `createCapboltStdioParams`.",
+            },
+            "wasm": {
+                "package": "capbolt-wasm",
+                "install": "crates/capbolt-wasm",
+                "cli_install": None,
+                "path": "crates/capbolt-wasm",
+                "note": "WebAssembly (`wasm-bindgen`) evaluator bundle emitted to `site/wasm/` for browser and Edge/Workers execution.",
+            },
+        },
+        "binaries": [
+            {
+                "target": "x86_64-unknown-linux-gnu",
+                "os": "linux",
+                "arch": "x86_64",
+                "libc": "gnu",
+                "archive": f"capbolt-{tag}-x86_64-unknown-linux-gnu.tar.gz",
+                "download_url": f"{download_base}/capbolt-{tag}-x86_64-unknown-linux-gnu.tar.gz",
+            },
+            {
+                "target": "x86_64-unknown-linux-musl",
+                "os": "linux",
+                "arch": "x86_64",
+                "libc": "musl",
+                "archive": f"capbolt-{tag}-x86_64-unknown-linux-musl.tar.gz",
+                "download_url": f"{download_base}/capbolt-{tag}-x86_64-unknown-linux-musl.tar.gz",
+            },
+            {
+                "target": "aarch64-unknown-linux-gnu",
+                "os": "linux",
+                "arch": "aarch64",
+                "libc": "gnu",
+                "archive": f"capbolt-{tag}-aarch64-unknown-linux-gnu.tar.gz",
+                "download_url": f"{download_base}/capbolt-{tag}-aarch64-unknown-linux-gnu.tar.gz",
+            },
+            {
+                "target": "aarch64-apple-darwin",
+                "os": "macos",
+                "arch": "aarch64",
+                "libc": "system",
+                "archive": f"capbolt-{tag}-aarch64-apple-darwin.tar.gz",
+                "download_url": f"{download_base}/capbolt-{tag}-aarch64-apple-darwin.tar.gz",
+            },
+            {
+                "target": "x86_64-pc-windows-msvc",
+                "os": "windows",
+                "arch": "x86_64",
+                "libc": "msvc",
+                "archive": f"capbolt-{tag}-x86_64-pc-windows-msvc.zip",
+                "download_url": f"{download_base}/capbolt-{tag}-x86_64-pc-windows-msvc.zip",
+            },
+        ],
         "known_limits": [
-            "Experimental pre-1.0 software; do not rely on CapBolt as your only security boundary.",
-            "Two-process HITL approval files live under CAPBOLT_APPROVAL_DIR (default ~/.capbolt); keep that directory outside agent-writable paths so an agent with shell access cannot approve itself.",
+            "stdio transport only (no HTTP/SSE server). Pair with an OS/container sandbox such as bwrap, sandbox-exec, or containers for upstream process isolation.",
+            "Two-process HITL approval files and default Ed25519 keys live under CAPBOLT_APPROVAL_DIR (default ~/.capbolt); keep that directory outside agent-writable paths so an agent with shell access cannot approve itself or forge audit signatures.",
             "SQL AST validation is defense-in-depth with an allowlist of pure functions, no FROM table functions, no EXPLAIN ANALYZE, and no nested FOR UPDATE/SELECT INTO; always connect upstream with a read-only database user.",
             "command_guard accepts exact allowed_argv arrays only; free-form command strings are rejected.",
-            "stdio transport only (no HTTP/SSE server), and SSRF URL checks do not prevent DNS rebinding or network MITM after validation.",
-            "Legacy v0.1.0 bypasses (framing, HITL, command guard, SQL FROM/denylist) were fixed in v0.2.0; v0.3.0 adds ANSI/bidi/tag display sanitization, bounded reads, duplicate-id rejection, case-insensitive redactor prefiltering, deny_unknown_fields, and optional MCP 2025 lockfile fields.",
+            "SSRF URL checks do not prevent DNS rebinding or TLS/network MITM after validation.",
+            "Do not rely on any single proxy as your sole security boundary; CapBolt does not detect natural-language prompt injection or guarantee DLP completeness outside configured redaction rules.",
         ],
         "protects": [
-            "Prevents a tool modified after lockfile pinning (including hidden bidi/tag chars or optional title/outputSchema/icons/execution/_meta fields) from being shown or run once verified via a filtered tools/list response.",
+            "Prevents a tool modified after lockfile pinning (including hidden bidi/tag chars, optional MCP 2025 fields, or page-2 paginated tools/list mutations) from being shown or run once verified via a filtered tools/list response.",
             "Bounds incoming frames before parsing (256 KiB cap), rejects duplicate JSON keys (including \\uXXXX escapes), raw or escaped NUL bytes, nesting depth > 32, and duplicate in-flight JSON-RPC request IDs.",
+            "Isolates upstream child processes with cmd.env_clear() (forwarding only safe OS runtime defaults plus explicit policy.env_allowlist entries) and pipes upstream stderr through a bounded sanitizer prefixed with [upstream stderr].",
+            "Performs full MCP initialize -> notifications/initialized -> paginated nextCursor discovery (max 64 pages with cycle guard and timeout) during capbolt lock.",
             "Enforces default-deny YAML RBAC/ABAC roles supplied out-of-band (--role / CAPBOLT_ROLE), rejects unknown policy keys, and prunes denied tools from tools/list.",
-            "Supports two-process HITL approvals (capbolt proxy + capbolt approve) with Unix 0600 atomic file creation, ANSI/bidi-sanitized raw review on stderr, SHA-256 binding, single-use consumption, and approval-token stripping before forwarding.",
+            "Supports two-process HITL approvals (capbolt proxy + capbolt approve/deny/watch) with Unix 0600 atomic file creation, fail-closed non-TTY confirmation requiring --yes, ANSI/bidi-sanitized raw review on stderr, SHA-256 binding, single-use consumption, and approval-token stripping before forwarding.",
             "Blocks path traversal, symlinks escaping the jail root, NTFS ADS syntax, and sensitive path segments (.env, .ssh, .aws, .kube).",
-            "Strips ANSI escapes and Unicode bidi/tag concealment chars before scrubbing known secret patterns (AWS, GitHub, Stripe, OpenAI/Anthropic, Slack, JWT, PEM keys, Bearer tokens, DB URIs) case-insensitively from outputs and audit logs.",
-            "Produces SHA-256 hash-chained audit.jsonl with exact-line tamper verification via capbolt audit verify.",
+            "Strips ANSI escapes and Unicode bidi/tag concealment chars before scrubbing known secret patterns (AWS, GitHub, Stripe, OpenAI/Anthropic, Slack, JWT, PEM keys, Bearer tokens, DB URIs) case-insensitively from outputs, upstream stderr, and audit logs.",
+            "Produces SHA-256 hash-chained and Ed25519-signed audit.jsonl (capbolt keygen, capbolt audit verify --pubkey) with SARIF 2.1.0 export (capbolt audit sarif) and offline posture scanning (capbolt doctor --json|--sarif|--strict).",
         ],
         "does_not_protect": [
-            "Does not isolate an agent that can write directly to CAPBOLT_APPROVAL_DIR, policy.yaml, capbolt.lock, or the capbolt binary.",
-            "Does not replace a read-only database role or OS/container sandboxing for upstream MCP servers.",
+            "Does not isolate an agent that can write directly to CAPBOLT_APPROVAL_DIR, Ed25519 signing keys, policy.yaml, capbolt.lock, or the capbolt binary.",
+            "Does not provide OS-level sandboxing (e.g., bwrap, sandbox-exec, seccomp, or containers) or replace a read-only database role for upstream MCP servers.",
             "Does not proxy remote HTTP/SSE MCP transports.",
             "Does not prevent DNS rebinding or TLS/network attacks after an allowed HTTPS domain passes Layer 3 URL parsing.",
             "Does not detect natural-language prompt injection or guarantee DLP completeness outside configured regex rules.",
         ],
         "layers": [
-            {"id": "L1", "name": "Admission", "module": "src/admission.rs", "summary": "Bounded 256 KiB reader, JSON depth ≤ 32, raw and \\u0000 NUL rejection, O(N) raw-byte duplicate-key scanner."},
-            {"id": "L2", "name": "Access & Schema Pinning", "module": "src/policy.rs, src/lockfile.rs", "summary": "Default-deny YAML RBAC/ABAC (deny_unknown_fields), tools/list pruning, raw RFC 8785 SHA-256 lockfile (+ MCP 2025 fields), list_changed invalidation, kill switch."},
-            {"id": "L3", "name": "Input Hardening", "module": "src/hardening.rs", "summary": "Anchored path jail, read-only SQL AST (pure function allowlist, no FROM table functions, no EXPLAIN ANALYZE or nested locks/INTO), SSRF allowlist, exact allowed_argv command guard."},
-            {"id": "L4", "name": "Cryptographic HITL", "module": "src/hitl.rs", "summary": "ANSI/bidi-sanitized raw tool and canonical JSON review on stderr, Unix 0600 atomic two-process files, SHA-256 binding, single-use consumption."},
-            {"id": "L5", "name": "Display Sanitization & Secret Redaction", "module": "src/redactor.rs", "summary": "ANSI CSI/OSC + Unicode bidi/tag stripper run before case-insensitive SIMD aho-corasick + ASCII DFA secret redaction."},
-            {"id": "L6", "name": "Audit Chain", "module": "src/audit.rs", "summary": "Non-blocking bounded mpsc writer producing SHA-256 hash-chained audit.jsonl with capbolt audit verify."},
-            {"id": "L7", "name": "Concurrent stdio Proxy", "module": "src/proxy.rs", "summary": "Bidirectional id-matched JSON-RPC proxy rejecting duplicate in-flight IDs, stripping approval tokens, and forwarding notifications/server requests without deadlock."},
+            {"id": "L1", "name": "Admission", "module": "crates/capbolt-core/src/admission.rs", "summary": "Bounded 256 KiB reader, JSON depth ≤ 32, raw and \\u0000 NUL rejection, O(N) raw-byte duplicate-key scanner."},
+            {"id": "L2", "name": "Access & Schema Pinning", "module": "crates/capbolt-core/src/policy.rs, crates/capbolt-core/src/lockfile.rs", "summary": "Default-deny YAML RBAC/ABAC (deny_unknown_fields), env_allowlist isolation, initialize + paginated SHA-256 lockfile (+ MCP 2025 fields), list_changed invalidation, kill switch."},
+            {"id": "L3", "name": "Input Hardening", "module": "crates/capbolt-core/src/hardening.rs", "summary": "Anchored path jail, read-only SQL AST (pure function allowlist, no FROM table functions, no EXPLAIN ANALYZE or nested locks/INTO), SSRF allowlist, exact allowed_argv command guard."},
+            {"id": "L4", "name": "Cryptographic HITL", "module": "crates/capbolt-core/src/hitl.rs", "summary": "ANSI/bidi-sanitized raw tool and canonical JSON review, Unix 0600 atomic two-process files, approve/deny/watch UX, non-TTY --yes gate, SHA-256 binding, single-use consumption."},
+            {"id": "L5", "name": "Display Sanitization & Secret Redaction", "module": "crates/capbolt-core/src/redactor.rs", "summary": "ANSI CSI/OSC, Unicode bidi/tag, and spoofed-banner stripper run before case-insensitive SIMD aho-corasick + ASCII DFA secret redaction on responses and upstream stderr."},
+            {"id": "L6", "name": "Signed Audit Chain & SARIF", "module": "crates/capbolt-core/src/audit.rs, crates/capbolt-core/src/signing.rs", "summary": "Non-blocking bounded mpsc writer producing SHA-256 hash-chained, Ed25519-signed audit.jsonl with audit verify --pubkey and SARIF 2.1.0 export."},
+            {"id": "L7", "name": "Concurrent stdio Proxy", "module": "crates/capbolt-core/src/proxy.rs", "summary": "Bidirectional id-matched JSON-RPC proxy with env_clear(), isolated stderr reader, cursor-paginated tools/list filtering, duplicate in-flight ID rejection, and approval-token stripping."},
         ],
         "cli_commands": [
             "capbolt proxy --policy <POLICY> [--role <ROLE>] [--lock <LOCK>] [--audit <AUDIT>] [--base-dir <DIR>] -- <UPSTREAM>...",
             "capbolt demo",
-            "capbolt init --client <claude-desktop|claude-code|cursor|vscode> --policy <POLICY> [--role <ROLE>] [--config <PATH>]",
+            "capbolt doctor [--dir <DIR>] [--audit <AUDIT>] [--json] [--sarif] [--strict]",
+            "capbolt init (--client <claude-desktop|claude-code|cursor|vscode> | --auto) --policy <POLICY> [--role <ROLE>] [--lock <LOCK>] [--audit <AUDIT>] [--config <PATH>]",
             "capbolt unwrap --client <claude-desktop|claude-code|cursor|vscode> [--config <PATH>]",
             "capbolt lock [--out <PATH>] -- <UPSTREAM>...",
-            "capbolt approve <CHALLENGE_ID>",
+            "capbolt approve <CHALLENGE_ID> [--yes]",
+            "capbolt deny <CHALLENGE_ID>",
+            "capbolt watch [--once]",
+            "capbolt keygen [--out-dir <DIR>]",
             "capbolt kill --on | --off",
-            "capbolt audit verify <PATH>",
+            "capbolt audit verify <PATH> [--pubkey <PATH_OR_HEX>]",
+            "capbolt audit sarif <PATH> [--out <OUT>]",
             "capbolt bench [--iterations <N>]",
         ],
     }
@@ -446,7 +539,7 @@ def main() -> int:
         f.write("\n")
 
     print(
-        f"Wrote {args.out} and {replays_out} (version={facts['version']}, tests={facts['test_count']}, scenarios={len(replays['scenarios'])})"
+        f"Wrote {args.out} and {replays_out} (version={facts['version']}, status={facts['status']}, tests={facts['test_count']}, vectors={facts['conformance_vector_count']}, scenarios={len(replays['scenarios'])})"
     )
     return 0
 

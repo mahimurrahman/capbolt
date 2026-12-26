@@ -120,7 +120,7 @@ pub fn run_demo() -> Result<(), String> {
     std::fs::create_dir_all(&sandbox_dir).map_err(|e| e.to_string())?;
     std::fs::write(sandbox_dir.join("readme.txt"), "safe demo file").map_err(|e| e.to_string())?;
 
-    let policy_yaml = include_str!("../examples/policy.yaml");
+    let policy_yaml = include_str!("../../../examples/policy.yaml");
     let policy = PolicyConfig::from_yaml_str(policy_yaml)?;
 
     let mut lockfile = Lockfile::new();
@@ -146,7 +146,7 @@ pub fn run_demo() -> Result<(), String> {
     let _ = gate.filter_tools_list_response(&mut init_list);
 
     println!(
-        "=== capbolt v{} (experimental) — 7-Layer Deterministic MCP Security Showcase ===",
+        "=== capbolt v{} — 7-Layer Deterministic MCP Security Showcase ===",
         env!("CARGO_PKG_VERSION")
     );
     println!("Zero API keys · Zero unsafe Rust · Default-deny stdio proxy\n");

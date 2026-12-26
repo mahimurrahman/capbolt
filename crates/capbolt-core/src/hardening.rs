@@ -6,6 +6,7 @@
 
 use crate::policy::ToolHardeningRule;
 use serde_json::Value;
+#[cfg(feature = "os")]
 use soft_canonicalize::anchored_canonicalize;
 use sqlparser::ast::{
     Expr, Function, Query, SelectItem, SetExpr, Statement, TableFactor, Visit, Visitor,
@@ -15,6 +16,7 @@ use sqlparser::parser::Parser;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::ControlFlow;
+#[cfg(feature = "os")]
 use std::path::{Component, Path, PathBuf};
 use url::Url;
 
@@ -109,7 +111,8 @@ pub const ALLOWED_SQL_FUNCTIONS: &[&str] = &[
     "variance",
 ];
 
-/// Evaluate all configured Layer 3 hardening rules for a tool's arguments.
+/// Evaluate all configured Layer 3 hardening rules for a tool's arguments (OS mode with symlink resolution).
+#[cfg(feature = "os")]
 pub fn validate_tool_args(
     rule: &ToolHardeningRule,
     args: &Value,
@@ -123,6 +126,28 @@ pub fn validate_tool_args(
         validate_path_jail(raw_path, &root)?;
     }
 
+    validate_non_path_tool_args(rule, args)
+}
+
+/// Evaluate all configured Layer 3 hardening rules lexically (zero filesystem I/O, `wasm32`-safe).
+pub fn validate_tool_args_lexical(
+    rule: &ToolHardeningRule,
+    args: &Value,
+) -> Result<(), HardeningError> {
+    if let Some(pj) = &rule.path_jail {
+        let raw_path = args.get(&pj.arg).and_then(Value::as_str).ok_or_else(|| {
+            HardeningError::PathJailViolation(format!("missing string argument '{}'", pj.arg))
+        })?;
+        validate_path_jail_lexical(raw_path, &pj.root)?;
+    }
+
+    validate_non_path_tool_args(rule, args)
+}
+
+fn validate_non_path_tool_args(
+    rule: &ToolHardeningRule,
+    args: &Value,
+) -> Result<(), HardeningError> {
     if let Some(sql_cfg) = &rule.sql_read_only {
         let raw_sql = args
             .get(&sql_cfg.arg)
@@ -166,6 +191,7 @@ pub fn validate_tool_args(
     Ok(())
 }
 
+#[cfg(feature = "os")]
 fn resolve_root(base_dir: &Path, root: &str) -> PathBuf {
     let p = Path::new(root);
     if p.is_absolute() {
@@ -175,10 +201,79 @@ fn resolve_root(base_dir: &Path, root: &str) -> PathBuf {
     }
 }
 
+/// Pure lexical Path Jail validator (zero filesystem I/O, `wasm32`-safe).
+///
+/// Blocks empty paths, null bytes, NTFS ADS (`:stream`), `..` parent traversal (both `/` and `\`),
+/// sensitive path segments (`.env`, `.ssh`, `.aws`, `.kube`, `id_rsa`, `id_ed25519`), and
+/// absolute paths escaping `root`.
+pub fn validate_path_jail_lexical(raw_path: &str, root: &str) -> Result<(), HardeningError> {
+    if raw_path.is_empty() {
+        return Err(HardeningError::PathJailViolation("empty path".into()));
+    }
+    if raw_path.contains('\0') {
+        return Err(HardeningError::PathJailViolation(
+            "null byte in path".into(),
+        ));
+    }
+
+    let without_drive = if raw_path.len() >= 2
+        && raw_path.as_bytes()[0].is_ascii_alphabetic()
+        && raw_path.as_bytes()[1] == b':'
+    {
+        &raw_path[2..]
+    } else {
+        raw_path
+    };
+    if without_drive.contains(':') {
+        return Err(HardeningError::PathJailViolation(
+            "NTFS alternate data stream syntax ':' is forbidden".into(),
+        ));
+    }
+
+    // Split on both '/' and '\' so Windows traversal works on every platform/WASM target
+    for seg in without_drive.split(['/', '\\']) {
+        if seg == ".." {
+            return Err(HardeningError::PathJailViolation(
+                "parent directory traversal '..' is forbidden".into(),
+            ));
+        }
+        if !seg.is_empty() {
+            check_sensitive_segment(seg)?;
+        }
+    }
+
+    let is_abs = raw_path.starts_with('/')
+        || raw_path.starts_with('\\')
+        || (raw_path.len() >= 2
+            && raw_path.as_bytes()[0].is_ascii_alphabetic()
+            && raw_path.as_bytes()[1] == b':');
+    if is_abs {
+        let norm_root: Vec<&str> = root
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        let norm_path: Vec<&str> = raw_path
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        if norm_root.is_empty()
+            || norm_path.len() < norm_root.len()
+            || norm_path[..norm_root.len()] != norm_root[..]
+        {
+            return Err(HardeningError::PathJailViolation(
+                "absolute path escapes jail root".into(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Path Jail using `soft-canonicalize` (`anchored` feature).
 ///
 /// Blocks: `..` traversal, symlinks escaping root, null bytes, NTFS ADS (`:stream`),
 /// and `.env` / `.ssh` / `.aws` / `.kube` reads.
+#[cfg(feature = "os")]
 pub fn validate_path_jail(raw_path: &str, root: &Path) -> Result<PathBuf, HardeningError> {
     if raw_path.is_empty() {
         return Err(HardeningError::PathJailViolation("empty path".into()));
@@ -255,17 +350,23 @@ pub fn validate_path_jail(raw_path: &str, root: &Path) -> Result<PathBuf, Harden
     Ok(target_to_check)
 }
 
+fn check_sensitive_segment(segment: &str) -> Result<(), HardeningError> {
+    let lower = segment.to_lowercase();
+    for &sens in SENSITIVE_SEGMENTS {
+        if lower == sens || lower.starts_with(&format!("{sens}.")) {
+            return Err(HardeningError::PathJailViolation(format!(
+                "access to sensitive path component '{lower}' is forbidden"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "os")]
 fn check_sensitive_components(path: &Path) -> Result<(), HardeningError> {
     for comp in path.components() {
         if let Component::Normal(os) = comp {
-            let lower = os.to_string_lossy().to_lowercase();
-            for &sens in SENSITIVE_SEGMENTS {
-                if lower == sens || lower.starts_with(&format!("{sens}.")) {
-                    return Err(HardeningError::PathJailViolation(format!(
-                        "access to sensitive path component '{lower}' is forbidden"
-                    )));
-                }
-            }
+            check_sensitive_segment(&os.to_string_lossy())?;
         }
     }
     Ok(())

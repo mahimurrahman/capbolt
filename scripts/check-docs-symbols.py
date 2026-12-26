@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify that every Rust symbol cited in guideline/agent.md's Source Code Map exists in src/."""
+"""Verify that every Rust symbol cited in guideline/agent.md's Source Code Map exists in source files."""
 
 import os
 import re
@@ -12,8 +12,11 @@ def main() -> int:
     with open(AGENT_MD, "r", encoding="utf-8") as f:
         text = f.read()
 
-    # Parse markdown table rows matching: | `src/foo.rs` | ... | `sym1`, `sym2` |
-    row_re = re.compile(r"^\|\s*`(src/[a-zA-Z0-9_]+\.rs)`\s*\|[^|]+\|([^|]+)\|\s*$", re.M)
+    # Parse markdown table rows matching: | `src/foo.rs` or `crates/capbolt-core/src/foo.rs` | ... | `sym1`, `sym2` |
+    row_re = re.compile(
+        r"^\|\s*`((?:crates/capbolt-(?:core|wasm)/)?src/[a-zA-Z0-9_]+\.rs)`\s*\|[^|]+\|([^|]+)\|\s*$",
+        re.M,
+    )
     rows = row_re.findall(text)
     if not rows:
         print("ERROR: No Source Code Map rows found in guideline/agent.md", file=sys.stderr)

@@ -1,0 +1,9 @@
+target/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+dist/
+*.so
+*.pyd
+*.dylib
+*.egg-info/

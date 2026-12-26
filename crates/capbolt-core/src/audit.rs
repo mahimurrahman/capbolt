@@ -9,9 +9,11 @@
 use crate::admission::{canonicalize_jcs, sha256_hex};
 use crate::lockfile::constant_time_eq;
 use crate::redactor::SecretRedactor;
+use crate::signing::{AuditSigner, key_id_from_pubkey_hex, verify_entry_signature};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -55,6 +57,10 @@ pub struct AuditRecord {
     pub schema_hash: Option<String>,
     pub prev_hash: String,
     pub entry_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signer_key_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 enum AuditCommand {
@@ -72,8 +78,17 @@ pub struct AuditWriter {
 }
 
 impl AuditWriter {
-    /// Start a background audit writer appending to `log_path`.
+    /// Start an unsigned background audit writer appending to `log_path`.
     pub fn spawn(log_path: PathBuf) -> Result<Self, String> {
+        Self::spawn_with_signer(log_path, None)
+    }
+
+    /// Start a background audit writer appending to `log_path`, optionally signing every
+    /// `entry_hash` with an Ed25519 [`AuditSigner`].
+    pub fn spawn_with_signer(
+        log_path: PathBuf,
+        signer: Option<AuditSigner>,
+    ) -> Result<Self, String> {
         if let Some(parent) = log_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -110,7 +125,8 @@ impl AuditWriter {
                             let (clean_reason, _) = redactor.redact_str(&ev.reason);
                             ev.reason = clean_reason.into_owned();
 
-                            let record = build_chained_record(seq, &prev_hash, *ev);
+                            let record =
+                                build_chained_record(seq, &prev_hash, *ev, signer.as_ref());
                             if let Ok(line) = serde_json::to_string(&record)
                                 && writeln!(file, "{line}").is_ok()
                             {
@@ -201,7 +217,12 @@ fn compute_record_hash(prev_hash: &str, record_without_hash: &Value) -> String {
     sha256_hex(&format!("{prev_hash}:{jcs}"))
 }
 
-fn build_chained_record(seq: u64, prev_hash: &str, ev: AuditEventInput) -> AuditRecord {
+fn build_chained_record(
+    seq: u64,
+    prev_hash: &str,
+    ev: AuditEventInput,
+    signer: Option<&AuditSigner>,
+) -> AuditRecord {
     let mut record = AuditRecord {
         seq,
         timestamp: Utc::now().to_rfc3339(),
@@ -217,19 +238,28 @@ fn build_chained_record(seq: u64, prev_hash: &str, ev: AuditEventInput) -> Audit
         schema_hash: ev.schema_hash,
         prev_hash: prev_hash.to_string(),
         entry_hash: String::new(),
+        signer_key_id: None,
+        signature: None,
     };
 
     let mut val = serde_json::to_value(&record).expect("AuditRecord serializes to JSON");
     if let Some(obj) = val.as_object_mut() {
         obj.remove("entry_hash");
+        obj.remove("signer_key_id");
+        obj.remove("signature");
     }
     record.entry_hash = compute_record_hash(prev_hash, &val);
+    if let Some(s) = signer {
+        record.signer_key_id = Some(s.key_id.clone());
+        record.signature = Some(s.sign_entry_hash(&record.entry_hash));
+    }
     record
 }
 
 #[derive(Debug, Clone)]
 pub struct AuditVerifyReport {
     pub entries_checked: u64,
+    pub signed_entries: u64,
     pub head_hash: String,
 }
 
@@ -247,6 +277,23 @@ impl std::fmt::Display for AuditVerifyError {
 
 /// Verify hash-chain integrity of an append-only `audit.jsonl` file from genesis to head.
 pub fn verify_audit_log(path: &Path) -> Result<AuditVerifyReport, AuditVerifyError> {
+    verify_audit_log_with_key(path, None)
+}
+
+/// Verify hash-chain integrity AND, when `pubkey_hex` is supplied, require valid Ed25519
+/// signatures matching that public key on every entry.
+pub fn verify_audit_log_with_key(
+    path: &Path,
+    pubkey_hex: Option<&str>,
+) -> Result<AuditVerifyReport, AuditVerifyError> {
+    let expected_key_id = match pubkey_hex {
+        Some(pk) => Some(key_id_from_pubkey_hex(pk).map_err(|msg| AuditVerifyError {
+            line: 0,
+            message: msg,
+        })?),
+        None => None,
+    };
+
     let content = fs::read_to_string(path).map_err(|e| AuditVerifyError {
         line: 0,
         message: format!("failed to read audit log '{}': {e}", path.display()),
@@ -255,6 +302,7 @@ pub fn verify_audit_log(path: &Path) -> Result<AuditVerifyReport, AuditVerifyErr
     let mut expected_prev = GENESIS_HASH.to_string();
     let mut expected_seq: u64 = 0;
     let mut checked: u64 = 0;
+    let mut signed_entries: u64 = 0;
 
     for (idx, raw_line) in content.lines().enumerate() {
         let lineno = idx + 1;
@@ -313,6 +361,14 @@ pub fn verify_audit_log(path: &Path) -> Result<AuditVerifyReport, AuditVerifyErr
                 message: "missing string 'entry_hash'".to_string(),
             })?;
 
+        // Exclude detached Ed25519 signature fields so the SHA-256 chain stays cleanly layered
+        let stored_key_id = obj
+            .remove("signer_key_id")
+            .and_then(|v| v.as_str().map(String::from));
+        let stored_sig = obj
+            .remove("signature")
+            .and_then(|v| v.as_str().map(String::from));
+
         let recomputed = compute_record_hash(&prev_hash, &parsed);
         if !constant_time_eq(stored_hash.as_bytes(), recomputed.as_bytes()) {
             return Err(AuditVerifyError {
@@ -325,6 +381,31 @@ pub fn verify_audit_log(path: &Path) -> Result<AuditVerifyReport, AuditVerifyErr
             });
         }
 
+        if let Some(pk) = pubkey_hex {
+            let sig = stored_sig.as_deref().ok_or_else(|| AuditVerifyError {
+                line: lineno,
+                message: "missing Ed25519 'signature' field".to_string(),
+            })?;
+            if let Some(expected_kid) = expected_key_id.as_deref()
+                && let Some(actual_kid) = stored_key_id.as_deref()
+                && actual_kid != expected_kid
+            {
+                return Err(AuditVerifyError {
+                    line: lineno,
+                    message: format!(
+                        "signer_key_id mismatch (expected '{expected_kid}', got '{actual_kid}')"
+                    ),
+                });
+            }
+            verify_entry_signature(pk, &stored_hash, sig).map_err(|msg| AuditVerifyError {
+                line: lineno,
+                message: msg,
+            })?;
+            signed_entries += 1;
+        } else if stored_sig.is_some() {
+            signed_entries += 1;
+        }
+
         expected_prev = stored_hash;
         expected_seq += 1;
         checked += 1;
@@ -332,6 +413,87 @@ pub fn verify_audit_log(path: &Path) -> Result<AuditVerifyReport, AuditVerifyErr
 
     Ok(AuditVerifyReport {
         entries_checked: checked,
+        signed_entries,
         head_hash: expected_prev,
     })
+}
+
+/// Export `DENY`, `QUARANTINE`, and `REQUIRE_APPROVAL` entries from `audit.jsonl` as SARIF 2.1.0 JSON.
+pub fn export_audit_sarif(path: &Path) -> Result<Value, String> {
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read audit log '{}': {e}", path.display()))?;
+
+    let mut rule_ids: BTreeSet<String> = BTreeSet::new();
+    let mut results: Vec<Value> = Vec::new();
+    let uri = path.display().to_string();
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let lineno = idx + 1;
+        if raw_line.trim().is_empty() {
+            continue;
+        }
+        let rec: AuditRecord = serde_json::from_str(raw_line)
+            .map_err(|e| format!("invalid audit JSON at line {lineno}: {e}"))?;
+
+        let level = match rec.verdict.as_str() {
+            "DENY" | "QUARANTINE" => "error",
+            "REQUIRE_APPROVAL" => "warning",
+            _ => continue,
+        };
+
+        rule_ids.insert(rec.rule_id.clone());
+        let mut props = serde_json::Map::new();
+        props.insert("audit_id".to_string(), json!(rec.audit_id));
+        props.insert("seq".to_string(), json!(rec.seq));
+        props.insert("timestamp".to_string(), json!(rec.timestamp));
+        props.insert("role".to_string(), json!(rec.role));
+        props.insert("tool".to_string(), json!(rec.tool));
+        props.insert("verdict".to_string(), json!(rec.verdict));
+        props.insert("args_sha256".to_string(), json!(rec.args_sha256));
+        props.insert("entry_hash".to_string(), json!(rec.entry_hash));
+        if let Some(kid) = rec.signer_key_id {
+            props.insert("signer_key_id".to_string(), json!(kid));
+        }
+
+        results.push(json!({
+            "ruleId": rec.rule_id,
+            "level": level,
+            "message": {
+                "text": format!("[{}] {} on tool '{}' (role '{}'): {}", rec.verdict, rec.rule_id, rec.tool, rec.role, rec.reason)
+            },
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": { "uri": uri },
+                    "region": { "startLine": lineno }
+                }
+            }],
+            "properties": Value::Object(props)
+        }));
+    }
+
+    let rules: Vec<Value> = rule_ids
+        .into_iter()
+        .map(|id| {
+            json!({
+                "id": id,
+                "shortDescription": { "text": format!("CapBolt runtime security rule {id}") }
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "capbolt",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "informationUri": "https://github.com/mahimurrahman/capbolt",
+                    "rules": rules
+                }
+            },
+            "results": results
+        }]
+    }))
 }

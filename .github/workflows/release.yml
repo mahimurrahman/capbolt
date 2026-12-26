@@ -7,47 +7,70 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-D warnings"
 
 jobs:
   verify:
     name: Verify before release
     runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: python3 scripts/check-docs-symbols.py
       - run: cargo test --all-targets
+      - run: cargo check -p capbolt-core --no-default-features --target wasm32-unknown-unknown
 
-  build:
+  build-binaries:
     name: Build (${{ matrix.target }})
     needs: verify
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
           - os: macos-latest
             target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && 'x86_64-unknown-linux-gnu,wasm32-unknown-unknown' || matrix.target }}
       - uses: Swatinem/rust-cache@v2
+
+      - name: Install musl-tools for static Linux build
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
-      - name: Package tarball and checksum
+
+      - name: Package tar.gz and checksum (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
         run: |
           mkdir -p dist
           TAG="${GITHUB_REF_NAME}"
@@ -58,20 +81,128 @@ jobs:
           else
             (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
           fi
-      - name: Generate facts.json on Linux
+
+      - name: Package zip and checksum (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $tag = $env:GITHUB_REF_NAME
+          $archive = "capbolt-$tag-${{ matrix.target }}.zip"
+          Compress-Archive -Path "target/${{ matrix.target }}/release/capbolt.exe" -DestinationPath "dist/$archive" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 "dist/$archive").Hash.ToLower()
+          "$hash  $archive" | Out-File -FilePath "dist/$archive.sha256" -Encoding ascii -NoNewline
+          "`n" | Out-File -FilePath "dist/$archive.sha256" -Encoding ascii -Append -NoNewline
+
+      - name: Cache wasm-bindgen-cli
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        id: cache-wbg
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: ${{ runner.os }}-wasm-bindgen-0.2.131
+
+      - name: Install wasm-bindgen-cli 0.2.131
+        if: matrix.target == 'x86_64-unknown-linux-gnu' && steps.cache-wbg.outputs.cache-hit != 'true'
+        run: cargo install --locked wasm-bindgen-cli --version 0.2.131
+
+      - name: Generate facts.json, replays.json, and web WASM bundle
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
+          TAG="${GITHUB_REF_NAME}"
           "./target/${{ matrix.target }}/release/capbolt" bench --iterations 500 | tee /tmp/bench.txt
-          python3 scripts/generate-facts.py --bench-file /tmp/bench.txt --out dist/facts.json
+          python3 scripts/generate-facts.py --bench-file /tmp/bench.txt --out dist/facts.json --replays-out dist/replays.json
+          python3 -m json.tool dist/facts.json > /dev/null
+          python3 -m json.tool dist/replays.json > /dev/null
+          cargo build --release -p capbolt-wasm --target wasm32-unknown-unknown
+          mkdir -p dist/wasm
+          wasm-bindgen --target web --out-dir dist/wasm target/wasm32-unknown-unknown/release/capbolt_wasm.wasm
+          WASM_ARCHIVE="capbolt-${TAG}-wasm-web.tar.gz"
+          tar -C dist -czf "dist/${WASM_ARCHIVE}" wasm
+          rm -rf dist/wasm
+          (cd dist && sha256sum "${WASM_ARCHIVE}" > "${WASM_ARCHIVE}.sha256")
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
           path: dist/*
 
+  build-python:
+    name: Build Python Wheel (linux x86_64)
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "bindings/python -> target"
+      - name: Build wheel with maturin
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --manifest-path bindings/python/Cargo.toml --out dist-python
+          manylinux: auto
+      - name: Checksum Python wheel(s)
+        run: |
+          (cd dist-python && for f in *.whl; do sha256sum "$f" > "$f.sha256"; done)
+          ls -la dist-python
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-python
+          path: dist-python/*
+
+  build-npm:
+    name: Build npm Tarball (Node native + WASM)
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            bindings/node -> target
+      - name: Cache wasm-bindgen-cli
+        id: cache-wbg
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: ${{ runner.os }}-wasm-bindgen-0.2.131
+      - name: Install wasm-bindgen-cli 0.2.131
+        if: steps.cache-wbg.outputs.cache-hit != 'true'
+        run: cargo install --locked wasm-bindgen-cli --version 0.2.131
+      - name: Build WASM + native Node addon and pack npm tarball
+        run: |
+          mkdir -p dist-npm bindings/typescript/native
+          cargo build --release -p capbolt-wasm --target wasm32-unknown-unknown
+          wasm-bindgen --target nodejs --out-dir bindings/typescript/wasm target/wasm32-unknown-unknown/release/capbolt_wasm.wasm
+          cargo build --release --manifest-path bindings/node/Cargo.toml
+          cp bindings/node/target/release/libcapbolt_node.so bindings/typescript/native/capbolt.node
+          (cd bindings/typescript && npm pack --pack-destination ../../dist-npm)
+          (cd dist-npm && for f in *.tgz; do sha256sum "$f" > "$f.sha256"; done)
+          ls -la dist-npm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-npm
+          path: dist-npm/*
+
   publish:
     name: Publish GitHub Release & Trigger Website Rebuild
-    needs: build
+    needs: [build-binaries, build-python, build-npm]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -82,6 +213,11 @@ jobs:
           cat artifacts/*.sha256 > artifacts/SHA256SUMS.txt
           rm -f artifacts/*.sha256
           ls -la artifacts
+      - name: Attest build provenance
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "artifacts/*"
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -97,3 +233,69 @@ jobs:
           else
             echo "VERCEL_DEPLOY_HOOK secret is not configured; skipping website deploy trigger."
           fi
+
+  publish-pypi:
+    name: Publish to PyPI (opt-in)
+    if: vars.PUBLISH_PYPI == 'true' && startsWith(github.ref, 'refs/tags/v')
+    needs: [build-python]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-python
+          path: dist-python
+      - name: Remove checksum sidecars before PyPI upload
+        run: rm -f dist-python/*.sha256
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-python
+
+  publish-npm:
+    name: Publish to npm (opt-in)
+    if: vars.PUBLISH_NPM == 'true' && startsWith(github.ref, 'refs/tags/v')
+    needs: [build-npm]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-npm
+          path: dist-npm
+      - name: Publish npm tarball
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN secret is not configured; skipping npm publish."
+            exit 0
+          fi
+          TGZ=$(ls dist-npm/*.tgz | head -n 1)
+          npm publish "$TGZ" --provenance --access public
+
+  publish-crates:
+    name: Publish to crates.io (opt-in)
+    if: vars.PUBLISH_CRATES == 'true' && startsWith(github.ref, 'refs/tags/v')
+    needs: [verify]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Publish capbolt-core and capbolt
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "CARGO_REGISTRY_TOKEN secret is not configured; skipping crates.io publish."
+            exit 0
+          fi
+          cargo publish -p capbolt-core
+          sleep 15
+          cargo publish -p capbolt

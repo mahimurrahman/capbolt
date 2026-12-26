@@ -385,10 +385,11 @@ impl PendingApprovalStore {
         let _ = fs::remove_file(path);
     }
 
-    /// Approve a pending challenge from disk in a separate process (`capbolt approve <id>`).
-    ///
-    /// Removes the pending file after writing the decision atomically, preventing re-approval.
-    pub fn approve_id_in_dir(approval_dir: &Path, challenge_id: &str) -> Result<String, HitlError> {
+    /// Load a single pending challenge without modifying it (used by `capbolt approve` review prompt).
+    pub fn load_pending(
+        approval_dir: &Path,
+        challenge_id: &str,
+    ) -> Result<ApprovalChallenge, HitlError> {
         if !is_safe_challenge_id(challenge_id) {
             return Err(HitlError::ChallengeNotFound(challenge_id.to_string()));
         }
@@ -397,11 +398,48 @@ impl PendingApprovalStore {
             .map_err(|_| HitlError::ChallengeNotFound(challenge_id.to_string()))?;
         let challenge: ApprovalChallenge = serde_json::from_str(&raw)
             .map_err(|_| HitlError::ChallengeNotFound(challenge_id.to_string()))?;
-
         if now_unix_secs() > challenge.expires_at {
             let _ = fs::remove_file(&pending_path);
             return Err(HitlError::Expired);
         }
+        Ok(challenge)
+    }
+
+    /// List all non-expired pending HITL challenges sorted by expiration ascending.
+    pub fn list_pending(approval_dir: &Path) -> Vec<ApprovalChallenge> {
+        let dir = Self::pending_dir(approval_dir);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let now = now_unix_secs();
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(challenge) = serde_json::from_str::<ApprovalChallenge>(&raw) else {
+                continue;
+            };
+            if now > challenge.expires_at {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            out.push(challenge);
+        }
+        out.sort_by_key(|c| (c.expires_at, c.challenge_id.clone()));
+        out
+    }
+
+    /// Approve a pending challenge from disk in a separate process (`capbolt approve <id>`).
+    ///
+    /// Removes the pending file after writing the decision atomically, preventing re-approval.
+    pub fn approve_id_in_dir(approval_dir: &Path, challenge_id: &str) -> Result<String, HitlError> {
+        let challenge = Self::load_pending(approval_dir, challenge_id)?;
+        let pending_path = Self::pending_dir(approval_dir).join(format!("{challenge_id}.json"));
 
         let token = format!(
             "cb1.{}.{}.{}.{}",
@@ -429,7 +467,35 @@ impl PendingApprovalStore {
         Ok(token)
     }
 
-    /// Atomically claim and consume a decision file written by `capbolt approve <id>`.
+    /// Explicitly deny a pending challenge from disk (`capbolt deny <id>`) so the waiting
+    /// proxy immediately rejects the call with `-32003` instead of hanging until TTL expiry.
+    pub fn deny_id_in_dir(approval_dir: &Path, challenge_id: &str) -> Result<(), HitlError> {
+        let challenge = Self::load_pending(approval_dir, challenge_id)?;
+        let pending_path = Self::pending_dir(approval_dir).join(format!("{challenge_id}.json"));
+
+        let record = ApprovalDecisionRecord {
+            decision: "deny".to_string(),
+            challenge_id: challenge.challenge_id,
+            nonce: challenge.nonce,
+            expires_at: challenge.expires_at,
+            binding_hash: challenge.binding_hash,
+            token: String::new(),
+        };
+
+        let dec_dir = Self::decisions_dir(approval_dir);
+        ensure_private_dir(&dec_dir)
+            .map_err(|_| HitlError::ChallengeNotFound(challenge_id.to_string()))?;
+        let dec_path = dec_dir.join(format!("{challenge_id}.json"));
+        let body = serde_json::to_string_pretty(&record)
+            .map_err(|_| HitlError::ChallengeNotFound(challenge_id.to_string()))?;
+        atomic_write_private(&dec_path, &format!("{body}\n"))
+            .map_err(|_| HitlError::ChallengeNotFound(challenge_id.to_string()))?;
+
+        let _ = fs::remove_file(&pending_path);
+        Ok(())
+    }
+
+    /// Atomically claim and consume a decision file written by `capbolt approve <id>` or `deny <id>`.
     pub fn take_decision(
         approval_dir: &Path,
         challenge_id: &str,

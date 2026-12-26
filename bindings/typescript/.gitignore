@@ -1,0 +1,3 @@
+native/*.node
+*.tgz
+wasm/capbolt_wasm*

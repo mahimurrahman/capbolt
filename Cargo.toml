@@ -1,29 +1,30 @@
+[workspace]
+members = [".", "crates/capbolt-core", "crates/capbolt-wasm"]
+default-members = [".", "crates/capbolt-core"]
+resolver = "3"
+
 [package]
 name = "capbolt"
-version = "0.3.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Experimental deterministic, default-deny Model Context Protocol (MCP) stdio security proxy in safe Rust."
+description = "Deterministic, default-deny Model Context Protocol (MCP) stdio security proxy in safe Rust."
 license = "Apache-2.0"
 repository = "https://github.com/mahimurrahman/capbolt"
 keywords = ["mcp", "security", "proxy", "ai-agents", "owasp"]
 categories = ["command-line-utilities", "security"]
 
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "capbolt"
+path = "src/main.rs"
+
 [dependencies]
-aho-corasick = "1.1"
-chrono = { version = "0.4", features = ["serde"] }
+capbolt-core = { path = "crates/capbolt-core", version = "1.0.0" }
 clap = { version = "4.6", features = ["derive", "env"] }
-ctrlc = "3.5"
-hex = "0.4"
-regex = "1.13"
-serde = { version = "1", features = ["derive"] }
-serde-saphyr = "3.2"
 serde_json = "1"
-sha2 = "0.10"
-soft-canonicalize = { version = "0.5", features = ["anchored"] }
-sqlparser = { version = "0.64", features = ["visitor"] }
-url = "2.5"
-uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3"

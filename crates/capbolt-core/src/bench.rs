@@ -56,7 +56,7 @@ pub fn run_benchmark(iterations: usize) -> Result<(), String> {
     std::fs::create_dir_all(&sandbox).map_err(|e| e.to_string())?;
     std::fs::write(sandbox.join("doc.txt"), "benchmark payload").map_err(|e| e.to_string())?;
 
-    let policy = PolicyConfig::from_yaml_str(include_str!("../examples/policy.yaml"))?;
+    let policy = PolicyConfig::from_yaml_str(include_str!("../../../examples/policy.yaml"))?;
     let mut lockfile = Lockfile::new();
     lockfile
         .pin_tools(&crate::demo::mock_tools())

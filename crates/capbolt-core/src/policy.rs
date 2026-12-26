@@ -7,8 +7,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+#[cfg(feature = "os")]
 use std::fs;
+#[cfg(feature = "os")]
 use std::io::ErrorKind;
+#[cfg(feature = "os")]
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +35,10 @@ pub struct PolicyConfig {
     pub roles: BTreeMap<String, RolePolicy>,
     #[serde(default)]
     pub tools: BTreeMap<String, ToolHardeningRule>,
+    /// Additional environment variable names forwarded to upstream MCP child processes.
+    /// Everything outside `SAFE_DEFAULT_ENV_VARS` and this list is stripped via `env_clear()`.
+    #[serde(default)]
+    pub env_allowlist: Vec<String>,
 }
 
 fn default_version() -> String {
@@ -105,6 +112,7 @@ pub struct PolicyOutcome {
 
 impl PolicyConfig {
     /// Load and validate YAML policy strictly using `serde-saphyr` (fail-closed on any error).
+    #[cfg(feature = "os")]
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed to read policy '{}': {e}", path.display()))?;
@@ -205,7 +213,66 @@ impl PolicyConfig {
     }
 }
 
+/// Safe OS runtime environment variables forwarded to upstream MCP child processes by default.
+///
+/// Secret-bearing variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `AWS_*`, `GITHUB_TOKEN`,
+/// `GH_TOKEN`, `DATABASE_URL`, `CAPBOLT_SIGNING_KEY`, etc.) are stripped unless explicitly
+/// allowlisted via `policy.env_allowlist`.
+pub const SAFE_DEFAULT_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "XDG_RUNTIME_DIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "SystemRoot",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "NVM_DIR",
+    "NPM_CONFIG_CACHE",
+    "UV_CACHE_DIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+];
+
+/// Clear the child process environment and forward only `SAFE_DEFAULT_ENV_VARS` plus any keys
+/// explicitly listed in `allowlist`.
+#[cfg(feature = "os")]
+pub fn apply_child_env_isolation(cmd: &mut std::process::Command, allowlist: &[String]) {
+    cmd.env_clear();
+    for key in SAFE_DEFAULT_ENV_VARS {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    for key in allowlist {
+        let trimmed = key.trim();
+        if !trimmed.is_empty()
+            && let Some(val) = std::env::var_os(trimmed)
+        {
+            cmd.env(trimmed, val);
+        }
+    }
+}
+
 /// Resolve the capbolt state directory (`CAPBOLT_HOME` or `~/.capbolt`).
+#[cfg(feature = "os")]
 pub fn capbolt_home_dir() -> PathBuf {
     if let Ok(custom) = std::env::var("CAPBOLT_HOME")
         && !custom.trim().is_empty()
@@ -224,6 +291,7 @@ pub fn capbolt_home_dir() -> PathBuf {
 /// Resolve the HITL approval directory (`CAPBOLT_APPROVAL_DIR`, defaulting to `capbolt_home_dir()`).
 ///
 /// Operators should place this directory where the agent process cannot write to it.
+#[cfg(feature = "os")]
 pub fn capbolt_approval_dir() -> PathBuf {
     if let Ok(custom) = std::env::var("CAPBOLT_APPROVAL_DIR")
         && !custom.trim().is_empty()
@@ -237,6 +305,7 @@ pub fn capbolt_approval_dir() -> PathBuf {
 ///
 /// - If the file does NOT exist (`NotFound`), returns `Ok(())`.
 /// - If the file EXISTS, OR if checking metadata fails (e.g., permission denied), returns `Err`.
+#[cfg(feature = "os")]
 pub fn check_kill_switch(capbolt_home: &Path) -> Result<(), String> {
     let ks_path = capbolt_home.join("KILL_SWITCH");
     match fs::symlink_metadata(&ks_path) {

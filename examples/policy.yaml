@@ -2,6 +2,12 @@ version: "1.0"
 default_decision: deny
 hitl_ttl_seconds: 120
 
+# Environment variables forwarded to the upstream MCP child process in addition
+# to safe OS runtime defaults (PATH, HOME, LANG, TMPDIR, etc.).
+# Secrets such as OPENAI_API_KEY, ANTHROPIC_API_KEY, AWS_*, GITHUB_TOKEN,
+# DATABASE_URL, and CAPBOLT_SIGNING_KEY are stripped by default unless explicitly listed.
+env_allowlist: []
+
 roles:
   guest:
     allowed_tools:

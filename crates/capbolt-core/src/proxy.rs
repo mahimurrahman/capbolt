@@ -17,8 +17,12 @@ use crate::hitl::{
     ApprovalChallenge, HitlManager, PendingApprovalStore, now_unix_secs, verify_binding,
 };
 use crate::lockfile::Lockfile;
-use crate::policy::{PolicyConfig, PolicyDecision, check_kill_switch};
-use crate::redactor::{SecretRedactor, sanitize_json_display_in_place};
+use crate::policy::{PolicyConfig, PolicyDecision, apply_child_env_isolation, check_kill_switch};
+use crate::pure_eval::filter_tools_array_in_place;
+use crate::redactor::{
+    SecretRedactor, sanitize_json_display_in_place, sanitize_upstream_stderr_line,
+};
+use crate::signing::AuditSigner;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -62,6 +66,7 @@ pub struct SecurityGate {
     pub hitl: HitlManager,
     pub redactor: SecretRedactor,
     pub audit: AuditWriter,
+    pub signer_key_id: Option<String>,
     pub quiet_stderr: bool,
 }
 
@@ -74,9 +79,35 @@ impl SecurityGate {
         lockfile: Option<Lockfile>,
         audit_log_path: PathBuf,
     ) -> Result<Self, String> {
-        let ttl = policy.hitl_ttl_seconds;
         let approval_dir = capbolt_home.clone();
-        let audit = AuditWriter::spawn(audit_log_path)?;
+        Self::new_with_approval_dir(
+            policy,
+            role,
+            base_dir,
+            capbolt_home,
+            approval_dir,
+            lockfile,
+            audit_log_path,
+        )
+    }
+
+    /// Construct a [`SecurityGate`] with an explicit HITL approval / Ed25519 key directory.
+    ///
+    /// Automatically loads or generates `<approval_dir>/keys/ed25519.{key,pub}` (or honors
+    /// `CAPBOLT_SIGNING_KEY`) so audit log entries are Ed25519-signed out of the box.
+    pub fn new_with_approval_dir(
+        policy: PolicyConfig,
+        role: String,
+        base_dir: PathBuf,
+        capbolt_home: PathBuf,
+        approval_dir: PathBuf,
+        lockfile: Option<Lockfile>,
+        audit_log_path: PathBuf,
+    ) -> Result<Self, String> {
+        let ttl = policy.hitl_ttl_seconds;
+        let signer = AuditSigner::load_or_create_in_dir(&approval_dir)?;
+        let signer_key_id = Some(signer.key_id.clone());
+        let audit = AuditWriter::spawn_with_signer(audit_log_path, Some(signer))?;
         Ok(Self {
             policy,
             role,
@@ -89,6 +120,7 @@ impl SecurityGate {
             hitl: HitlManager::new(ttl),
             redactor: SecretRedactor::new(),
             audit,
+            signer_key_id,
             quiet_stderr: false,
         })
     }
@@ -108,58 +140,77 @@ impl SecurityGate {
         }
     }
 
-    /// Process a `tools/list` response from upstream: verify/quarantine mutated tools against
-    /// `capbolt.lock` (OWASP MCP03) and prune denied tools for the active role (OWASP MCP10).
-    ///
-    /// Replaces the verified tool set atomically so only tools verified in this filtered list
-    /// can be invoked when a lockfile is configured.
+    /// Process a non-paginated `tools/list` response from upstream: verify/quarantine mutated
+    /// tools against `capbolt.lock` (OWASP MCP03) and prune denied tools for the active role
+    /// (OWASP MCP10), replacing the verified cache atomically.
     pub fn filter_tools_list_response(&self, response: &mut Value) -> (usize, Vec<String>) {
-        let mut quarantined: Vec<String> = Vec::new();
-        let mut next_live: HashMap<String, String> = HashMap::new();
-        let mut next_verified: HashSet<String> = HashSet::new();
+        self.filter_tools_list_response_page(response, false)
+    }
 
-        if let Some(tools_arr) = response
-            .get_mut("result")
-            .and_then(|r| r.get_mut("tools"))
-            .and_then(Value::as_array_mut)
-        {
-            tools_arr.retain(|tool| {
-                let Ok((name, digest)) = crate::lockfile::hash_tool_definition(tool) else {
-                    return false;
-                };
-                next_live.insert(name.clone(), digest.clone());
-                if let Some(ref lf) = self.lockfile
-                    && let Err(err) = lf.verify_tool(tool)
-                {
-                    let audit_id = short_audit_id();
-                    self.audit.log_non_blocking(AuditEventInput {
-                        audit_id,
-                        role: self.role.clone(),
-                        tool: name.clone(),
-                        verdict: "QUARANTINE".to_string(),
-                        rule_id: "SCHEMA_RUG_PULL".to_string(),
-                        reason: err.to_string(),
-                        args_sha256: sha256_hex("{}"),
-                        redacted_args: json!({}),
-                        latency_us: 0,
-                        schema_hash: Some(digest),
-                    });
-                    quarantined.push(name);
-                    return false;
-                }
-                next_verified.insert(name);
-                true
+    /// Process one page of a `tools/list` response.
+    ///
+    /// When `is_paginated` is `false` (no client `params.cursor`), replaces the verified tool set
+    /// atomically. When `is_paginated` is `true` (cursor continuation), merges newly verified tools
+    /// while removing any tool whose definition failed lockfile verification on this page.
+    pub fn filter_tools_list_response_page(
+        &self,
+        response: &mut Value,
+        is_paginated: bool,
+    ) -> (usize, Vec<String>) {
+        let outcome =
+            filter_tools_array_in_place(&self.policy, self.lockfile.as_ref(), &self.role, response);
+        let pruned = outcome.pruned;
+        let quarantined = outcome.quarantined;
+        let verified_entries = outcome.verified_entries;
+        let failed_entries = outcome.failed_entries;
+
+        for (name, digest) in &failed_entries {
+            let reason = if let Some(ref lf) = self.lockfile {
+                lf.verify_digest(name, digest)
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| format!("schema mismatch for '{name}'"))
+            } else {
+                format!("schema mismatch for '{name}'")
+            };
+            let audit_id = short_audit_id();
+            self.audit.log_non_blocking(AuditEventInput {
+                audit_id,
+                role: self.role.clone(),
+                tool: name.clone(),
+                verdict: "QUARANTINE".to_string(),
+                rule_id: "SCHEMA_RUG_PULL".to_string(),
+                reason,
+                args_sha256: sha256_hex("{}"),
+                redacted_args: json!({}),
+                latency_us: 0,
+                schema_hash: Some(digest.clone()),
             });
         }
 
         if let Ok(mut live_map) = self.live_tool_hashes.lock() {
-            *live_map = next_live;
+            if !is_paginated {
+                live_map.clear();
+            }
+            for (name, digest) in &verified_entries {
+                live_map.insert(name.clone(), digest.clone());
+            }
+            for (name, digest) in &failed_entries {
+                live_map.insert(name.clone(), digest.clone());
+            }
         }
         if let Ok(mut verified_set) = self.verified_tools.lock() {
-            *verified_set = next_verified;
+            if !is_paginated {
+                verified_set.clear();
+            }
+            for (name, _) in &verified_entries {
+                verified_set.insert(name.clone());
+            }
+            for (name, _) in &failed_entries {
+                verified_set.remove(name);
+            }
         }
 
-        let pruned = self.policy.prune_tools_list(&self.role, response);
         (pruned, quarantined)
     }
 
@@ -447,28 +498,40 @@ fn id_key(id: &Value) -> String {
     serde_json::to_string(id).unwrap_or_default()
 }
 
+struct PendingClientReq {
+    method: String,
+    is_paginated: bool,
+}
+
 struct ProxyState {
-    pending_client_reqs: HashMap<String, String>,
+    pending_client_reqs: HashMap<String, PendingClientReq>,
     pending_server_reqs: HashSet<String>,
     client_eof: bool,
     upstream_eof: bool,
     active_hitl_waits: usize,
 }
 
+const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
+
 /// Run the transparent `stdio` subprocess proxy (Layer 7).
 ///
-/// Spawns `upstream_cmd[0]` with `upstream_cmd[1..]` and proxies newline-delimited JSON-RPC 2.0
-/// frames concurrently through Layers 1–6. Never writes non-JSON-RPC output to `stdout`.
+/// Spawns `upstream_cmd[0]` with `upstream_cmd[1..]`, applies default child environment isolation
+/// (`env_clear()` + `SAFE_DEFAULT_ENV_VARS` + `policy.env_allowlist`), pipes and sanitizes child
+/// `stderr` (preventing ANSI/bidi/HITL-banner spoofing and secret leaks), and proxies
+/// newline-delimited JSON-RPC 2.0 frames concurrently through Layers 1–6.
 pub fn run_stdio_proxy(gate: &SecurityGate, upstream_cmd: &[String]) -> Result<(), String> {
     if upstream_cmd.is_empty() {
         return Err("upstream command cannot be empty".to_string());
     }
 
-    let mut child = Command::new(&upstream_cmd[0])
-        .args(&upstream_cmd[1..])
+    let mut cmd = Command::new(&upstream_cmd[0]);
+    cmd.args(&upstream_cmd[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped());
+    apply_child_env_isolation(&mut cmd, &gate.policy.env_allowlist);
+
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn upstream '{}': {e}", upstream_cmd[0]))?;
 
@@ -486,6 +549,32 @@ pub fn run_stdio_proxy(gate: &SecurityGate, upstream_cmd: &[String]) -> Result<(
         .stdout
         .take()
         .ok_or_else(|| "failed to open upstream stdout".to_string())?;
+    let child_stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "failed to open upstream stderr".to_string())?;
+
+    let quiet = gate.quiet_stderr;
+    let err_handle = std::thread::Builder::new()
+        .name("capbolt-upstream-stderr".to_string())
+        .spawn(move || {
+            let redactor = SecretRedactor::new();
+            let mut reader = BufReader::new(child_stderr);
+            let mut buf = Vec::new();
+            while let Ok(Some(_)) = read_bounded_line(&mut reader, &mut buf, MAX_STDERR_LINE_BYTES)
+            {
+                if quiet {
+                    continue;
+                }
+                let raw = String::from_utf8_lossy(&buf);
+                let safe = sanitize_upstream_stderr_line(&raw, &redactor);
+                let stderr = io::stderr();
+                let mut err_lock = stderr.lock();
+                let _ = writeln!(err_lock, "[upstream stderr] {safe}");
+                let _ = err_lock.flush();
+            }
+        })
+        .map_err(|e| format!("failed to spawn stderr sanitizer thread: {e}"))?;
 
     let res = proxy_loop(
         gate,
@@ -497,6 +586,7 @@ pub fn run_stdio_proxy(gate: &SecurityGate, upstream_cmd: &[String]) -> Result<(
     );
 
     teardown_child(&mut child);
+    let _ = err_handle.join();
     gate.audit.flush();
     res
 }
@@ -626,20 +716,21 @@ where
                     continue;
                 };
                 let key = id_key(&id);
-                let matched_method = state
+                let matched_req = state
                     .lock()
                     .ok()
                     .and_then(|mut st| st.pending_client_reqs.remove(&key));
 
-                let Some(req_method) = matched_method else {
+                let Some(req_info) = matched_req else {
                     if !gate.quiet_stderr {
                         eprintln!("capbolt: dropped unmatched upstream response id={key}");
                     }
                     continue;
                 };
 
-                if req_method == "tools/list" {
-                    let (pruned, quarantined) = gate.filter_tools_list_response(&mut up_frame);
+                if req_info.method == "tools/list" {
+                    let (pruned, quarantined) =
+                        gate.filter_tools_list_response_page(&mut up_frame, req_info.is_paginated);
                     if (pruned > 0 || !quarantined.is_empty()) && !gate.quiet_stderr {
                         eprintln!(
                             "capbolt: tools/list filtered (pruned={pruned}, quarantined={})",
@@ -871,8 +962,13 @@ where
 
                         if let Ok(mut st) = state.lock() {
                             if let Some(ref id) = maybe_id {
-                                st.pending_client_reqs
-                                    .insert(id_key(id), "tools/call".to_string());
+                                st.pending_client_reqs.insert(
+                                    id_key(id),
+                                    PendingClientReq {
+                                        method: "tools/call".to_string(),
+                                        is_paginated: false,
+                                    },
+                                );
                             }
                             st.active_hitl_waits += 1;
                         }
@@ -956,9 +1052,19 @@ where
 
             // Register pending client request BEFORE writing upstream so fast replies cannot race
             if let Some(id) = maybe_id {
+                let is_paginated = method == "tools/list"
+                    && frame
+                        .pointer("/params/cursor")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| !c.is_empty());
                 let mut st = state.lock().map_err(|_| "proxy state lock poisoned")?;
-                st.pending_client_reqs
-                    .insert(id_key(&id), method.to_string());
+                st.pending_client_reqs.insert(
+                    id_key(&id),
+                    PendingClientReq {
+                        method: method.to_string(),
+                        is_paginated,
+                    },
+                );
             }
 
             let mut up_opt = upstream_in

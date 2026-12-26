@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "version": "0.3.0",
-  "tag": "v0.3.0",
-  "source_commit": "71b0e07",
+  "version": "1.0.0",
+  "tag": "v1.0.0",
+  "source_commit": "f9f4518",
   "scenarios": [
     {
       "id": "rug-pull-notification",
@@ -12,7 +12,7 @@
       "verdict": "QUARANTINE",
       "test_file": "tests/security_fixes.rs",
       "test_name": "repro_fix1_notification_before_tools_list_does_not_leak_mutated_tool",
-      "source_url": "https://github.com/mahimurrahman/capbolt/blob/v0.3.0/tests/security_fixes.rs#L87-L163",
+      "source_url": "https://github.com/mahimurrahman/capbolt/blob/v1.0.0/tests/security_fixes.rs#L87-L163",
       "summary": "Upstream emits a log notification before tools/list with a mutated read_file description. CapBolt matches frames by id, quarantines read_file from tools/list while keeping query_db, and denies the subsequent tools/call.",
       "steps": [
         {
@@ -143,7 +143,7 @@
       "verdict": "DENY",
       "test_file": "tests/security_fixes.rs",
       "test_name": "repro_fix4_sql_blocks_from_pg_ls_dir_and_setval",
-      "source_url": "https://github.com/mahimurrahman/capbolt/blob/v0.3.0/tests/security_fixes.rs#L27-L55",
+      "source_url": "https://github.com/mahimurrahman/capbolt/blob/v1.0.0/tests/security_fixes.rs#L27-L55",
       "summary": "Allowlist AST blocks table-valued functions in FROM, sequence mutators, schema-qualified functions, and EXPLAIN ANALYZE \u2014 while letting pure read-only queries pass.",
       "steps": [
         {
@@ -227,7 +227,7 @@
       "verdict": "DENY",
       "test_file": "tests/security_fixes.rs",
       "test_name": "fix3_command_guard_rejects_freeform_string_and_enforces_exact_argv",
-      "source_url": "https://github.com/mahimurrahman/capbolt/blob/v0.3.0/tests/security_fixes.rs#L479-L515",
+      "source_url": "https://github.com/mahimurrahman/capbolt/blob/v1.0.0/tests/security_fixes.rs#L479-L515",
       "summary": "Only exact element-for-element matches in command_guard.allowed_argv are forwarded. Free-form strings, git -c alias execution, and shell metacharacters are rejected.",
       "allowed_argv": [
         [

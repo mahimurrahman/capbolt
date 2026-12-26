@@ -1,0 +1,16 @@
+[package]
+name = "capbolt-wasm"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.89"
+description = "WebAssembly bindings for CapBolt pure deterministic security evaluators."
+license = "Apache-2.0"
+repository = "https://github.com/mahimurrahman/capbolt"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+capbolt-core = { path = "../capbolt-core", default-features = false }
+serde_json = "1"
+wasm-bindgen = "=0.2.131"
