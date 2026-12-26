@@ -2,7 +2,12 @@
 //!
 //! Every approval binds cryptographically to:
 //!   `sha256(tool_name || ":" || sha256(jcs(args)) || ":" || role || ":" || expires_at || ":" || nonce)`
-//! and enforces atomic single-use consumption via `AtomicBool::compare_exchange`.
+//! and enforces single-use consumption via `AtomicBool::compare_exchange` in memory and
+//! atomic rename-and-remove for two-process approvals (`capbolt proxy` + `capbolt approve`).
+//!
+//! Security boundary note: keep `CAPBOLT_APPROVAL_DIR` (default: `CAPBOLT_HOME` / `~/.capbolt`)
+//! outside directories the agent process can write to. An agent with shell write access to
+//! the approval directory can approve its own requests.
 
 use crate::admission::{canonicalize_jcs, sha256_hex};
 use crate::lockfile::constant_time_eq;
@@ -11,7 +16,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -53,6 +58,16 @@ impl ApprovalChallenge {
             self.binding_hash
         )
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalDecisionRecord {
+    pub decision: String,
+    pub challenge_id: String,
+    pub nonce: String,
+    pub expires_at: u64,
+    pub binding_hash: String,
+    pub token: String,
 }
 
 #[derive(Debug, Clone)]
@@ -173,7 +188,7 @@ impl HitlManager {
         challenge
     }
 
-    /// Approve a pending challenge, returning a single-use cryptographically bound grant.
+    /// Approve a pending challenge in memory, returning a single-use cryptographically bound grant.
     pub fn approve(
         &self,
         challenge_id: &str,
@@ -236,24 +251,21 @@ impl HitlManager {
                 .ok_or(HitlError::BindingMismatch)?
         };
 
-        // Recompute expected cryptographic binding from live `(tool_name, args, role, expires_at, nonce)`
-        let canonical = canonicalize_jcs(args);
-        let args_sha256 = sha256_hex(&canonical);
-        let expected_binding =
-            compute_hitl_binding(tool_name, &args_sha256, role, expires_at, nonce);
-
-        if !constant_time_eq(expected_binding.as_bytes(), provided_hash.as_bytes())
-            || !constant_time_eq(expected_binding.as_bytes(), grant.binding_hash.as_bytes())
-        {
-            return Err(HitlError::BindingMismatch);
-        }
+        verify_binding(
+            tool_name,
+            args,
+            role,
+            expires_at,
+            nonce,
+            provided_hash,
+            &grant.binding_hash,
+        )?;
 
         let now = now_secs.unwrap_or_else(now_unix_secs);
         if now > expires_at {
             return Err(HitlError::Expired);
         }
 
-        // Atomic single-use consumption via compare_exchange (prevents concurrent & sequential replay)
         grant
             .consumed
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -263,43 +275,156 @@ impl HitlManager {
     }
 }
 
-/// Out-of-band file-backed approval store for `capbolt approve <id>`.
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct PendingApprovalStore {
-    pub pending: HashMap<String, ApprovalChallenge>,
-    pub approved_tokens: HashMap<String, String>,
+/// Verify cryptographic binding in constant time against live `(tool_name, args, role, expires_at, nonce)`.
+pub fn verify_binding(
+    tool_name: &str,
+    args: &Value,
+    role: &str,
+    expires_at: u64,
+    nonce: &str,
+    provided_hash: &str,
+    stored_hash: &str,
+) -> Result<(), HitlError> {
+    let canonical = canonicalize_jcs(args);
+    let args_sha256 = sha256_hex(&canonical);
+    let expected_binding = compute_hitl_binding(tool_name, &args_sha256, role, expires_at, nonce);
+
+    if !constant_time_eq(expected_binding.as_bytes(), provided_hash.as_bytes())
+        || !constant_time_eq(expected_binding.as_bytes(), stored_hash.as_bytes())
+    {
+        return Err(HitlError::BindingMismatch);
+    }
+    Ok(())
 }
 
+/// Validate a challenge ID contains only safe characters (no path traversal).
+fn is_safe_challenge_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("failed to create '{}': {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn atomic_write_private(target: &Path, content: &str) -> Result<(), String> {
+    let tmp = target.with_extension(format!("tmp.{}", std::process::id()));
+    fs::write(&tmp, content).map_err(|e| format!("failed to write '{}': {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, target)
+        .map_err(|e| format!("failed to atomically replace '{}': {e}", target.display()))
+}
+
+/// Out-of-band file-backed approval store for two-process `capbolt proxy` + `capbolt approve`.
+///
+/// Uses atomic per-challenge JSON files under:
+/// - `<approval_dir>/approvals/pending/<challenge_id>.json`
+/// - `<approval_dir>/approvals/decisions/<challenge_id>.json`
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct PendingApprovalStore;
+
 impl PendingApprovalStore {
-    pub fn load(capbolt_home: &Path) -> Self {
-        let path = capbolt_home.join("approvals.json");
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+    fn pending_dir(approval_dir: &Path) -> PathBuf {
+        approval_dir.join("approvals").join("pending")
     }
 
-    pub fn save(&self, capbolt_home: &Path) -> Result<(), String> {
-        fs::create_dir_all(capbolt_home).map_err(|e| e.to_string())?;
-        let path = capbolt_home.join("approvals.json");
-        let body = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(path, format!("{body}\n")).map_err(|e| e.to_string())
+    fn decisions_dir(approval_dir: &Path) -> PathBuf {
+        approval_dir.join("approvals").join("decisions")
     }
 
-    pub fn approve_id(&mut self, challenge_id: &str) -> Result<String, HitlError> {
-        let challenge = self
-            .pending
-            .remove(challenge_id)
-            .ok_or_else(|| HitlError::ChallengeNotFound(challenge_id.to_string()))?;
+    /// Persist a pending challenge atomically so a separate `capbolt approve` process can read it.
+    pub fn save_pending(approval_dir: &Path, challenge: &ApprovalChallenge) -> Result<(), String> {
+        if !is_safe_challenge_id(&challenge.challenge_id) {
+            return Err("invalid challenge ID".into());
+        }
+        let dir = Self::pending_dir(approval_dir);
+        ensure_private_dir(&dir)?;
+        let path = dir.join(format!("{}.json", challenge.challenge_id));
+        let body = serde_json::to_string_pretty(challenge).map_err(|e| e.to_string())?;
+        atomic_write_private(&path, &format!("{body}\n"))
+    }
+
+    /// Remove a pending challenge file (e.g. on timeout or shutdown).
+    pub fn remove_pending(approval_dir: &Path, challenge_id: &str) {
+        if !is_safe_challenge_id(challenge_id) {
+            return;
+        }
+        let path = Self::pending_dir(approval_dir).join(format!("{challenge_id}.json"));
+        let _ = fs::remove_file(path);
+    }
+
+    /// Approve a pending challenge from disk in a separate process (`capbolt approve <id>`).
+    ///
+    /// Removes the pending file after writing the decision atomically, preventing re-approval.
+    pub fn approve_id_in_dir(approval_dir: &Path, challenge_id: &str) -> Result<String, HitlError> {
+        if !is_safe_challenge_id(challenge_id) {
+            return Err(HitlError::ChallengeNotFound(challenge_id.to_string()));
+        }
+        let pending_path = Self::pending_dir(approval_dir).join(format!("{challenge_id}.json"));
+        let raw = fs::read_to_string(&pending_path)
+            .map_err(|_| HitlError::ChallengeNotFound(challenge_id.to_string()))?;
+        let challenge: ApprovalChallenge = serde_json::from_str(&raw)
+            .map_err(|_| HitlError::ChallengeNotFound(challenge_id.to_string()))?;
+
         if now_unix_secs() > challenge.expires_at {
+            let _ = fs::remove_file(&pending_path);
             return Err(HitlError::Expired);
         }
+
         let token = format!(
             "cb1.{}.{}.{}.{}",
             challenge.challenge_id, challenge.nonce, challenge.expires_at, challenge.binding_hash
         );
-        self.approved_tokens
-            .insert(challenge.challenge_id, token.clone());
+        let record = ApprovalDecisionRecord {
+            decision: "approve".to_string(),
+            challenge_id: challenge.challenge_id.clone(),
+            nonce: challenge.nonce,
+            expires_at: challenge.expires_at,
+            binding_hash: challenge.binding_hash,
+            token: token.clone(),
+        };
+
+        let dec_dir = Self::decisions_dir(approval_dir);
+        ensure_private_dir(&dec_dir)
+            .map_err(|_| HitlError::ChallengeNotFound(challenge_id.to_string()))?;
+        let dec_path = dec_dir.join(format!("{challenge_id}.json"));
+        let body = serde_json::to_string_pretty(&record)
+            .map_err(|_| HitlError::ChallengeNotFound(challenge_id.to_string()))?;
+        atomic_write_private(&dec_path, &format!("{body}\n"))
+            .map_err(|_| HitlError::ChallengeNotFound(challenge_id.to_string()))?;
+
+        let _ = fs::remove_file(&pending_path);
         Ok(token)
+    }
+
+    /// Atomically claim and consume a decision file written by `capbolt approve <id>`.
+    pub fn take_decision(
+        approval_dir: &Path,
+        challenge_id: &str,
+    ) -> Option<ApprovalDecisionRecord> {
+        if !is_safe_challenge_id(challenge_id) {
+            return None;
+        }
+        let dec_path = Self::decisions_dir(approval_dir).join(format!("{challenge_id}.json"));
+        let claimed = dec_path.with_extension("claimed");
+        if fs::rename(&dec_path, &claimed).is_err() {
+            return None;
+        }
+        let raw = fs::read_to_string(&claimed).ok();
+        let _ = fs::remove_file(&claimed);
+        raw.and_then(|s| serde_json::from_str(&s).ok())
     }
 }

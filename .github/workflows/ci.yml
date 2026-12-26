@@ -12,7 +12,7 @@ env:
 
 jobs:
   check:
-    name: Format, Clippy, Test & Release Smoke
+    name: Format, Clippy, Docs, Test & Release Smoke
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -32,6 +32,9 @@ jobs:
       - name: Enforce clippy (-D warnings)
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Verify guideline/agent.md symbols exist in src/
+        run: python3 scripts/check-docs-symbols.py
+
       - name: Run unit and adversarial security test suite
         run: cargo test --all-targets -- --nocapture
 
@@ -41,5 +44,8 @@ jobs:
       - name: Smoke-test 6-attack live demo
         run: ./target/release/capbolt demo
 
-      - name: Smoke-test latency benchmark
-        run: ./target/release/capbolt bench --iterations 200
+      - name: Smoke-test latency benchmark & generate site/facts.json
+        run: |
+          ./target/release/capbolt bench --iterations 200 | tee /tmp/bench.txt
+          python3 scripts/generate-facts.py --bench-file /tmp/bench.txt --out site/facts.json
+          python3 -m json.tool site/facts.json > /dev/null

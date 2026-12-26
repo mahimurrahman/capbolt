@@ -1,6 +1,8 @@
-//! Layer 3 — Input Hardening (Path Jail, SQL Read-Only AST, SSRF Guard, Command Guard).
+//! Layer 3 — Input Hardening (Path Jail, SQL Read-Only AST, SSRF Guard, Exact-Argv Command Guard).
 //!
-//! All checks are 100% deterministic, local, and fail-closed.
+//! All checks are 100% deterministic and local. AST/pattern checks are defense-in-depth:
+//! - For `sql_read_only`, always connect the upstream MCP server with a read-only database user.
+//! - For `command_guard`, only exact `allowed_argv` arrays are permitted (no free-form strings).
 
 use crate::policy::ToolHardeningRule;
 use serde_json::Value;
@@ -40,30 +42,71 @@ impl std::error::Error for HardeningError {}
 /// Sensitive path segments blocked even if placed inside an allowed root.
 const SENSITIVE_SEGMENTS: &[&str] = &[".env", ".ssh", ".aws", ".kube", "id_rsa", "id_ed25519"];
 
-/// Dangerous SQL functions blocked even inside SELECT statements.
-const DANGEROUS_SQL_FUNCTIONS: &[&str] = &[
-    "pg_backup_start",
-    "pg_backup_stop",
-    "pg_start_backup",
-    "pg_stop_backup",
-    "pg_read_file",
-    "pg_read_binary_file",
-    "pg_ls_dir",
-    "pg_stat_file",
-    "pg_execute_server_program",
-    "pg_sleep",
-    "lo_import",
-    "lo_export",
-    "lo_get",
-    "lo_put",
-    "dblink",
-    "dblink_exec",
-    "dblink_connect",
-    "load_file",
-    "query_to_xml",
-    "xp_cmdshell",
-    "sys_exec",
-    "sys_eval",
+/// Strict allowlist of pure, side-effect-free SQL scalar/aggregate functions.
+///
+/// Any function NOT in this list (including `pg_ls_dir`, `setval`, `nextval`, `currval`,
+/// `pg_read_file`, `dblink`, `lo_import`, custom UDFs, etc.) is rejected by default.
+/// Schema-qualified function calls (e.g., `pg_catalog.lower`) are also rejected.
+pub const ALLOWED_SQL_FUNCTIONS: &[&str] = &[
+    "abs",
+    "avg",
+    "btrim",
+    "ceil",
+    "ceiling",
+    "char_length",
+    "character_length",
+    "coalesce",
+    "concat",
+    "concat_ws",
+    "count",
+    "current_date",
+    "current_timestamp",
+    "date_part",
+    "date_trunc",
+    "extract",
+    "floor",
+    "greatest",
+    "initcap",
+    "json_agg",
+    "json_build_object",
+    "jsonb_agg",
+    "jsonb_build_object",
+    "least",
+    "left",
+    "length",
+    "lower",
+    "lpad",
+    "ltrim",
+    "max",
+    "md5",
+    "min",
+    "mod",
+    "now",
+    "nullif",
+    "octet_length",
+    "position",
+    "replace",
+    "reverse",
+    "right",
+    "round",
+    "rpad",
+    "rtrim",
+    "split_part",
+    "sqrt",
+    "stddev",
+    "stddev_pop",
+    "stddev_samp",
+    "strpos",
+    "substr",
+    "substring",
+    "sum",
+    "to_char",
+    "trim",
+    "trunc",
+    "upper",
+    "var_pop",
+    "var_samp",
+    "variance",
 ];
 
 /// Evaluate all configured Layer 3 hardening rules for a tool's arguments.
@@ -98,10 +141,26 @@ pub fn validate_tool_args(
     }
 
     if let Some(cmd) = &rule.command_guard {
-        let raw_cmd = args.get(&cmd.arg).and_then(Value::as_str).ok_or_else(|| {
-            HardeningError::CommandViolation(format!("missing string argument '{}'", cmd.arg))
+        let raw_val = args.get(&cmd.arg).ok_or_else(|| {
+            HardeningError::CommandViolation(format!("missing argv array argument '{}'", cmd.arg))
         })?;
-        validate_command(raw_cmd, &cmd.allowed_binaries)?;
+        let arr = raw_val.as_array().ok_or_else(|| {
+            HardeningError::CommandViolation(format!(
+                "argument '{}' must be an array of strings (free-form command strings are rejected)",
+                cmd.arg
+            ))
+        })?;
+        let mut argv = Vec::with_capacity(arr.len());
+        for item in arr {
+            let s = item.as_str().ok_or_else(|| {
+                HardeningError::CommandViolation(format!(
+                    "argument '{}' must contain only strings",
+                    cmd.arg
+                ))
+            })?;
+            argv.push(s.to_string());
+        }
+        validate_command_argv(&argv, &cmd.allowed_argv)?;
     }
 
     Ok(())
@@ -170,7 +229,6 @@ pub fn validate_path_jail(raw_path: &str, root: &Path) -> Result<PathBuf, Harden
             HardeningError::PathJailViolation(format!("path canonicalization failed: {e}"))
         })?
     } else {
-        // First check real symlink destination using soft_canonicalize on joined path
         let real_resolved =
             soft_canonicalize::soft_canonicalize(canonical_root.join(candidate_path)).map_err(
                 |e| HardeningError::PathJailViolation(format!("symlink resolution failed: {e}")),
@@ -180,7 +238,6 @@ pub fn validate_path_jail(raw_path: &str, root: &Path) -> Result<PathBuf, Harden
                 "symlink or path escapes jail root".into(),
             ));
         }
-        // Also enforce anchored_canonicalize from soft-canonicalize (anchored feature)
         anchored_canonicalize(&canonical_root, candidate_path).map_err(|e| {
             HardeningError::PathJailViolation(format!("anchored canonicalization failed: {e}"))
         })?
@@ -217,8 +274,11 @@ fn check_sensitive_components(path: &Path) -> Result<(), HardeningError> {
 /// SQL Read-Only AST validator using `sqlparser`.
 ///
 /// Permits ONLY single-statement pure `SELECT` / `WITH` / `EXPLAIN` (wrapping pure query).
-/// Blocks multi-statement escapes, writable CTEs (`WITH d AS (DELETE ...) SELECT`),
-/// `SELECT ... INTO`, and dangerous functions (`pg_backup_start`, `pg_read_file`, `lo_import`, etc.).
+/// Uses a strict allowlist (`ALLOWED_SQL_FUNCTIONS`) for all function calls, rejects
+/// schema-qualified function names, and blocks all table-valued functions in `FROM`
+/// (such as `FROM pg_ls_dir('/')` or `FROM dblink(...)`).
+///
+/// Defense-in-depth note: always connect the upstream database with a read-only DB user.
 pub fn validate_sql_read_only(sql: &str) -> Result<(), HardeningError> {
     let trimmed = sql.trim();
     if trimmed.is_empty() {
@@ -251,14 +311,12 @@ pub fn validate_sql_read_only(sql: &str) -> Result<(), HardeningError> {
 }
 
 fn validate_query_ast(query: &Query) -> Result<(), HardeningError> {
-    // Reject FOR UPDATE / FOR SHARE locking clauses if present
     if !query.locks.is_empty() {
         return Err(HardeningError::SqlViolation(
             "locking clauses (FOR UPDATE/SHARE) are forbidden in read-only mode".into(),
         ));
     }
 
-    // Validate CTEs (block writable CTEs like `WITH d AS (DELETE ...) SELECT`)
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
             validate_query_ast(&cte.query)?;
@@ -267,8 +325,7 @@ fn validate_query_ast(query: &Query) -> Result<(), HardeningError> {
 
     validate_set_expr(&query.body)?;
 
-    // Walk entire AST to catch dangerous functions anywhere in expressions, projections, filters, or CTEs
-    let mut visitor = DangerousSqlVisitor { violation: None };
+    let mut visitor = SqlAllowlistVisitor { violation: None };
     let _ = query.visit(&mut visitor);
     if let Some(err) = visitor.violation {
         return Err(HardeningError::SqlViolation(err));
@@ -316,6 +373,14 @@ fn validate_set_expr(expr: &SetExpr) -> Result<(), HardeningError> {
 
 fn validate_table_factor(factor: &TableFactor) -> Result<(), HardeningError> {
     match factor {
+        TableFactor::Table { name, args, .. } => {
+            if args.is_some() {
+                return Err(HardeningError::SqlViolation(format!(
+                    "table-valued function '{name}' in FROM clause is forbidden"
+                )));
+            }
+            Ok(())
+        }
         TableFactor::Derived { subquery, .. } => validate_query_ast(subquery),
         TableFactor::NestedJoin {
             table_with_joins, ..
@@ -326,15 +391,28 @@ fn validate_table_factor(factor: &TableFactor) -> Result<(), HardeningError> {
             }
             Ok(())
         }
-        _ => Ok(()),
+        TableFactor::Function { name, .. } => Err(HardeningError::SqlViolation(format!(
+            "table-valued function '{name}' in FROM clause is forbidden"
+        ))),
+        TableFactor::TableFunction { .. } => Err(HardeningError::SqlViolation(
+            "table-valued function in FROM clause is forbidden".into(),
+        )),
+        TableFactor::JsonTable { .. }
+        | TableFactor::OpenJsonTable { .. }
+        | TableFactor::XmlTable { .. } => Err(HardeningError::SqlViolation(
+            "structured table-valued function in FROM clause is forbidden".into(),
+        )),
+        other => Err(HardeningError::SqlViolation(format!(
+            "unsupported table factor in FROM clause is forbidden (fail-closed): {other}"
+        ))),
     }
 }
 
-struct DangerousSqlVisitor {
+struct SqlAllowlistVisitor {
     violation: Option<String>,
 }
 
-impl Visitor for DangerousSqlVisitor {
+impl Visitor for SqlAllowlistVisitor {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
@@ -343,6 +421,14 @@ impl Visitor for DangerousSqlVisitor {
             if self.violation.is_some() {
                 return ControlFlow::Break(());
             }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+        if let Err(HardeningError::SqlViolation(msg)) = validate_table_factor(factor) {
+            self.violation = Some(msg);
+            return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
     }
@@ -356,12 +442,21 @@ impl Visitor for DangerousSqlVisitor {
     }
 }
 
-impl DangerousSqlVisitor {
+impl SqlAllowlistVisitor {
     fn check_function(&mut self, func: &Function) {
-        let full_name = func.name.to_string().to_lowercase();
-        let base_name = full_name.rsplit('.').next().unwrap_or(&full_name);
-        if DANGEROUS_SQL_FUNCTIONS.contains(&base_name) {
-            self.violation = Some(format!("dangerous SQL function '{base_name}' is forbidden"));
+        if func.name.0.len() != 1 {
+            self.violation = Some(format!(
+                "schema-qualified SQL function '{}' is forbidden",
+                func.name
+            ));
+            return;
+        }
+        let base_name = func.name.to_string().to_lowercase();
+        let trimmed = base_name.trim_matches('"');
+        if !ALLOWED_SQL_FUNCTIONS.contains(&trimmed) {
+            self.violation = Some(format!(
+                "SQL function '{trimmed}' is not in ALLOWED_SQL_FUNCTIONS"
+            ));
         }
     }
 }
@@ -371,6 +466,8 @@ impl DangerousSqlVisitor {
 /// Enforces `https://`, blocks embedded credentials, loopback (`127.0.0.1`, `::1`, `localhost`),
 /// cloud metadata (`169.254.169.254`), RFC1918 private ranges, IPv6 ULA/link-local, and
 /// any domain not explicitly listed in `allowed_domains`.
+///
+/// Note: does not prevent DNS rebinding or network MITM after URL validation.
 pub fn validate_ssrf_url(raw_url: &str, allowed_domains: &[String]) -> Result<Url, HardeningError> {
     if raw_url.contains('\0')
         || raw_url
@@ -409,7 +506,6 @@ pub fn validate_ssrf_url(raw_url: &str, allowed_domains: &[String]) -> Result<Ur
         )));
     }
 
-    // Strip IPv6 brackets if present and check IP literals
     let ip_candidate = host_str.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = ip_candidate.parse::<IpAddr>()
         && is_forbidden_ip(ip)
@@ -447,14 +543,14 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
 
 fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();
-    ip.is_loopback()          // 127.0.0.0/8
-        || ip.is_private()    // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
-        || ip.is_link_local() // 169.254.0.0/16 (AWS/GCP/Azure metadata 169.254.169.254)
-        || ip.is_unspecified() // 0.0.0.0
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
         || ip.is_broadcast()
         || ip.is_multicast()
-        || a == 0             // 0.0.0.0/8
-        || (a == 100 && (64..=127).contains(&b)) // CGNAT 100.64.0.0/10
+        || a == 0
+        || (a == 100 && (64..=127).contains(&b))
 }
 
 fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
@@ -462,42 +558,55 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
         return is_forbidden_ipv4(v4);
     }
     let segs = ip.segments();
-    ip.is_loopback()           // ::1
-        || ip.is_unspecified() // ::
+    ip.is_loopback()
+        || ip.is_unspecified()
         || ip.is_multicast()
-        || (segs[0] & 0xfe00) == 0xfc00 // Unique local fc00::/7
-        || (segs[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+        || (segs[0] & 0xfe00) == 0xfc00
+        || (segs[0] & 0xffc0) == 0xfe80
 }
 
-/// Command Guard: blocks shell metacharacters and enforces binary allowlist.
-pub fn validate_command(raw_cmd: &str, allowed_binaries: &[String]) -> Result<(), HardeningError> {
-    let trimmed = raw_cmd.trim();
-    if trimmed.is_empty() {
-        return Err(HardeningError::CommandViolation("empty command".into()));
+/// Exact-argv Command Guard: rejects free-form command strings and permits ONLY exact
+/// element-for-element matches against `allowed_argv`.
+///
+/// Binary names (`argv[0]`) may not contain path separators (`/` or `\`).
+pub fn validate_command_argv(
+    argv: &[String],
+    allowed_argv: &[Vec<String>],
+) -> Result<(), HardeningError> {
+    if argv.is_empty() {
+        return Err(HardeningError::CommandViolation("empty argv array".into()));
+    }
+    if allowed_argv.is_empty() {
+        return Err(HardeningError::CommandViolation(
+            "no allowed_argv entries configured (fail-closed)".into(),
+        ));
     }
 
-    const FORBIDDEN_SUBSTRS: &[&str] =
-        &[";", "&&", "||", "|", "`", "$(", ">", "<", "\n", "\r", "\0"];
-    for &tok in FORBIDDEN_SUBSTRS {
-        if trimmed.contains(tok) {
-            return Err(HardeningError::CommandViolation(format!(
-                "forbidden shell metacharacter '{tok}' detected"
-            )));
+    let binary = &argv[0];
+    if binary.is_empty() || binary.contains('/') || binary.contains('\\') {
+        return Err(HardeningError::CommandViolation(
+            "binary name must not be empty or contain path separators".into(),
+        ));
+    }
+
+    for part in argv {
+        if part.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+            return Err(HardeningError::CommandViolation(
+                "control character forbidden in argv element".into(),
+            ));
         }
     }
 
-    let first_token = trimmed
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| HardeningError::CommandViolation("missing command binary".into()))?;
-    let binary = Path::new(first_token)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(first_token);
+    let matched = allowed_argv.iter().any(|allowed| {
+        !allowed.is_empty()
+            && !allowed[0].contains('/')
+            && !allowed[0].contains('\\')
+            && allowed == argv
+    });
 
-    if !allowed_binaries.iter().any(|b| b == binary) {
+    if !matched {
         return Err(HardeningError::CommandViolation(format!(
-            "binary '{binary}' is not in allowed_binaries"
+            "argv for '{binary}' does not match any exact allowed_argv entry"
         )));
     }
 

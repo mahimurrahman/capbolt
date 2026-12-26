@@ -7,13 +7,13 @@ use capbolt::bench::run_benchmark;
 use capbolt::clients::{McpClient, unwrap_client_config, wrap_client_config};
 use capbolt::demo::{run_demo, run_embedded_mock_server};
 use capbolt::hitl::PendingApprovalStore;
-use capbolt::lockfile::Lockfile;
-use capbolt::policy::{PolicyConfig, capbolt_home_dir, check_kill_switch};
+use capbolt::lockfile::{Lockfile, read_tools_list_response};
+use capbolt::policy::{PolicyConfig, capbolt_approval_dir, capbolt_home_dir, check_kill_switch};
 use capbolt::proxy::{SecurityGate, run_stdio_proxy};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 
@@ -21,7 +21,7 @@ use std::process::{Command, ExitCode, Stdio};
 #[command(
     name = "capbolt",
     version,
-    about = "Small, deterministic, fail-closed MCP runtime security proxy in Rust"
+    about = "Experimental deterministic, default-deny MCP stdio security proxy in safe Rust"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -156,8 +156,9 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             };
             let base = base_dir
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            let gate =
+            let mut gate =
                 SecurityGate::new(policy_cfg, role, base, capbolt_home_dir(), lockfile, audit)?;
+            gate.set_approval_dir(capbolt_approval_dir());
             run_stdio_proxy(&gate, &upstream)
         }
 
@@ -191,10 +192,9 @@ fn dispatch(cli: Cli) -> Result<(), String> {
         Commands::Lock { out, upstream } => generate_lockfile(&out, &upstream),
 
         Commands::Approve { challenge_id } => {
-            let home = capbolt_home_dir();
-            let mut store = PendingApprovalStore::load(&home);
-            let token = store.approve_id(&challenge_id).map_err(|e| e.to_string())?;
-            store.save(&home)?;
+            let approval_dir = capbolt_approval_dir();
+            let token = PendingApprovalStore::approve_id_in_dir(&approval_dir, &challenge_id)
+                .map_err(|e| e.to_string())?;
             println!("Approved challenge '{challenge_id}'. Single-use token:\n{token}");
             Ok(())
         }
@@ -261,17 +261,16 @@ fn generate_lockfile(out_path: &std::path::Path, upstream: &[String]) -> Result<
     let mut stdin = child.stdin.take().ok_or("missing upstream stdin")?;
     let mut stdout = BufReader::new(child.stdout.take().ok_or("missing upstream stdout")?);
 
-    let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} });
+    let req_id = json!(1);
+    let req = json!({ "jsonrpc": "2.0", "id": req_id, "method": "tools/list", "params": {} });
     writeln!(stdin, "{req}").map_err(|e| e.to_string())?;
     stdin.flush().map_err(|e| e.to_string())?;
 
-    let mut line = String::new();
-    stdout.read_line(&mut line).map_err(|e| e.to_string())?;
+    let resp = read_tools_list_response(&mut stdout, &req_id);
     let _ = child.kill();
     let _ = child.wait();
+    let resp = resp?;
 
-    let resp: Value = serde_json::from_str(line.trim())
-        .map_err(|e| format!("invalid tools/list JSON from upstream: {e}"))?;
     let tools = resp
         .pointer("/result/tools")
         .and_then(Value::as_array)

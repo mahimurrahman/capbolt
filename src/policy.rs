@@ -85,7 +85,7 @@ pub struct SsrfGuardConfig {
 pub struct CommandGuardConfig {
     pub arg: String,
     #[serde(default)]
-    pub allowed_binaries: Vec<String>,
+    pub allowed_argv: Vec<Vec<String>>,
 }
 
 /// Policy evaluation result (internal detail kept strictly for stderr/audit, never returned to agent).
@@ -212,6 +212,18 @@ pub fn capbolt_home_dir() -> PathBuf {
         return PathBuf::from(profile).join(".capbolt");
     }
     PathBuf::from(".capbolt")
+}
+
+/// Resolve the HITL approval directory (`CAPBOLT_APPROVAL_DIR`, defaulting to `capbolt_home_dir()`).
+///
+/// Operators should place this directory where the agent process cannot write to it.
+pub fn capbolt_approval_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("CAPBOLT_APPROVAL_DIR")
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    capbolt_home_dir()
 }
 
 /// Fail-closed emergency kill-switch check (`<capbolt_home>/KILL_SWITCH`).

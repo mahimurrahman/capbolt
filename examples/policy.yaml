@@ -43,7 +43,7 @@ tools:
       root: "./sandbox"
   query_db:
     sql_read_only:
-      arg: sql
+      arg: sql # Defense-in-depth: always connect upstream with a read-only database user.
   fetch_url:
     ssrf_guard:
       arg: url
@@ -52,9 +52,8 @@ tools:
         - "api.example.com"
   run_command:
     command_guard:
-      arg: command
-      allowed_binaries:
-        - "ls"
-        - "cat"
-        - "wc"
-        - "git"
+      arg: argv # Exact argument lists only; free-form command strings are rejected.
+      allowed_argv:
+        - ["ls", "-la"]
+        - ["git", "status"]
+        - ["git", "diff", "--stat"]

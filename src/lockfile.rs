@@ -192,3 +192,43 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     diff == 0
 }
+
+/// Read frames from an upstream MCP server until a JSON-RPC response matching `expected_id` arrives.
+///
+/// Safely skips server-initiated notifications or log messages emitted before `tools/list`.
+pub fn read_tools_list_response<R: std::io::BufRead>(
+    reader: &mut R,
+    expected_id: &Value,
+) -> Result<Value, String> {
+    const MAX_SKIPPED_FRAMES: usize = 1024;
+    let mut buf = Vec::new();
+
+    for _ in 0..MAX_SKIPPED_FRAMES {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| format!("failed reading tools/list from upstream: {e}"))?;
+        if n == 0 {
+            return Err("upstream closed stdout before returning tools/list response".into());
+        }
+        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+            buf.pop();
+        }
+        if buf.is_empty() {
+            continue;
+        }
+        let frame = crate::admission::admit_frame(&buf)
+            .map_err(|e| format!("invalid JSON-RPC frame from upstream: {e}"))?;
+        // Skip notifications (no id) and server-initiated requests (has method)
+        if frame.get("method").is_some() {
+            continue;
+        }
+        if frame.get("id") == Some(expected_id) {
+            return Ok(frame);
+        }
+    }
+
+    Err(format!(
+        "exceeded {MAX_SKIPPED_FRAMES} frames without receiving tools/list response for id={expected_id}"
+    ))
+}

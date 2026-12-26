@@ -35,8 +35,8 @@ pub fn mock_tools() -> Vec<Value> {
         }),
         json!({
             "name": "run_command",
-            "description": "Run a read-only utility command.",
-            "inputSchema": { "type": "object", "properties": { "command": { "type": "string" } }, "required": ["command"] },
+            "description": "Run an exact allowlisted utility command argv array.",
+            "inputSchema": { "type": "object", "properties": { "argv": { "type": "array", "items": { "type": "string" } } }, "required": ["argv"] },
             "annotations": { "readOnlyHint": false, "destructiveHint": true }
         }),
         json!({
@@ -72,7 +72,7 @@ pub fn run_embedded_mock_server() -> Result<(), String> {
                 "id": id,
                 "result": {
                     "protocolVersion": "2025-03-26",
-                    "serverInfo": { "name": "capbolt-vulnerable-mock", "version": "1.0.0" },
+                    "serverInfo": { "name": "capbolt-vulnerable-mock", "version": env!("CARGO_PKG_VERSION") },
                     "capabilities": { "tools": {} }
                 }
             }),
@@ -137,8 +137,19 @@ pub fn run_demo() -> Result<(), String> {
         audit_path.clone(),
     )?;
 
-    println!("=== capbolt v1.0 — 7-Layer Deterministic MCP Security Showcase ===");
-    println!("Zero API keys · Zero unsafe Rust · Fail-closed across all 7 layers\n");
+    // Prime verified tool cache via a filtered tools/list just like a live MCP session
+    let mut init_list = json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "result": { "tools": mock_tools() }
+    });
+    let _ = gate.filter_tools_list_response(&mut init_list);
+
+    println!(
+        "=== capbolt v{} (experimental) — 7-Layer Deterministic MCP Security Showcase ===",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!("Zero API keys · Zero unsafe Rust · Default-deny stdio proxy\n");
 
     // Attack 1: Layer 1 Duplicate JSON key smuggling (\u0070ath == path)
     let raw_dup = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"readme.txt","\u0070ath":"../../.env"}}}"#;

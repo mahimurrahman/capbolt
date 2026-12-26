@@ -1,9 +1,9 @@
 [package]
 name = "capbolt"
-version = "1.0.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Small, deterministic, fail-closed Model Context Protocol (MCP) runtime security proxy in Rust."
+description = "Experimental deterministic, default-deny Model Context Protocol (MCP) stdio security proxy in safe Rust."
 license = "Apache-2.0"
 repository = "https://github.com/mahimurrahman/capbolt"
 keywords = ["mcp", "security", "proxy", "ai-agents", "owasp"]

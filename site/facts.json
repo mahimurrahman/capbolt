@@ -1,0 +1,188 @@
+{
+  "schema_version": 1,
+  "name": "capbolt",
+  "version": "0.2.0",
+  "tag": "v0.2.0",
+  "status": "experimental",
+  "headline_claim": "A changed MCP tool never runs.",
+  "license": "Apache-2.0",
+  "edition": "2024",
+  "rust_version": "1.89",
+  "repository": "https://github.com/mahimurrahman/capbolt",
+  "source_commit": "dacf7f7",
+  "generated_at": "2026-12-26T04:45:19Z",
+  "release_url": "https://github.com/mahimurrahman/capbolt/releases/tag/v0.2.0",
+  "download_base_url": "https://github.com/mahimurrahman/capbolt/releases/download/v0.2.0",
+  "binary_bytes": 7573664,
+  "unsafe_code": "forbidden (#![forbid(unsafe_code)])",
+  "test_count": 19,
+  "tests": [
+    {
+      "file": "tests/adversarial.rs",
+      "name": "t01_layer1_duplicate_keys_unicode_escape_null_bytes_depth_and_size"
+    },
+    {
+      "file": "tests/adversarial.rs",
+      "name": "t02_layer2_fail_closed_rbac_uniform_anti_enumeration_and_tools_list_pruning"
+    },
+    {
+      "file": "tests/adversarial.rs",
+      "name": "t03_layer2_lockfile_sha256_rug_pull_quarantine"
+    },
+    {
+      "file": "tests/adversarial.rs",
+      "name": "t04_layer2_kill_switch_fail_closed"
+    },
+    {
+      "file": "tests/adversarial.rs",
+      "name": "t05_layer3_path_jail_traversal_symlinks_ntfs_ads_and_sensitive_files"
+    },
+    {
+      "file": "tests/adversarial.rs",
+      "name": "t06_layer3_sql_read_only_ast_blocks_writable_ctes_and_dangerous_funcs"
+    },
+    {
+      "file": "tests/adversarial.rs",
+      "name": "t07_layer3_ssrf_and_command_guards"
+    },
+    {
+      "file": "tests/adversarial.rs",
+      "name": "t08_layer4_crypto_hitl_raw_payload_replay_expiry_and_arg_swap"
+    },
+    {
+      "file": "tests/adversarial.rs",
+      "name": "t09_layer5_bidirectional_secret_redaction_in_outputs_and_audit_logs"
+    },
+    {
+      "file": "tests/adversarial.rs",
+      "name": "t10_layer6_hash_chained_audit_tamper_detection_and_client_wrap_unwrap"
+    },
+    {
+      "file": "tests/security_fixes.rs",
+      "name": "repro_fix4_sql_blocks_from_pg_ls_dir_and_setval"
+    },
+    {
+      "file": "tests/security_fixes.rs",
+      "name": "repro_fix1_unverified_pinned_tool_denied_before_filtered_tools_list"
+    },
+    {
+      "file": "tests/security_fixes.rs",
+      "name": "repro_fix1_notification_before_tools_list_does_not_leak_mutated_tool"
+    },
+    {
+      "file": "tests/security_fixes.rs",
+      "name": "repro_fix2_two_process_hitl_approval_completes_and_blocks_replay"
+    },
+    {
+      "file": "tests/security_fixes.rs",
+      "name": "fix1_lock_skips_early_notifications_and_matches_by_id"
+    },
+    {
+      "file": "tests/security_fixes.rs",
+      "name": "fix1_tools_list_changed_invalidates_verified_tool_cache"
+    },
+    {
+      "file": "tests/security_fixes.rs",
+      "name": "fix1_server_request_client_reply_does_not_deadlock"
+    },
+    {
+      "file": "tests/security_fixes.rs",
+      "name": "fix2_hitl_arg_swap_and_timeout_fail_closed"
+    },
+    {
+      "file": "tests/security_fixes.rs",
+      "name": "fix3_command_guard_rejects_freeform_string_and_enforces_exact_argv"
+    }
+  ],
+  "benchmarks": {
+    "iterations": 500,
+    "os": "Linux",
+    "arch": "x86_64",
+    "hot_path_gate_us": {
+      "p50": 62.33,
+      "p95": 120.15,
+      "p99": 424.14,
+      "mean": 73.31
+    },
+    "stdio_loopback_mean_us": 149.28
+  },
+  "known_limits": [
+    "Experimental pre-1.0 software; do not rely on CapBolt as your only security boundary.",
+    "Two-process HITL approval files live under CAPBOLT_APPROVAL_DIR (default ~/.capbolt); keep that directory outside agent-writable paths so an agent with shell access cannot approve itself.",
+    "SQL AST validation is defense-in-depth with an allowlist of pure functions and no FROM table functions; always connect upstream with a read-only database user.",
+    "command_guard accepts exact allowed_argv arrays only; free-form command strings are rejected.",
+    "stdio transport only (no HTTP/SSE server), and SSRF URL checks do not prevent DNS rebinding or network MITM after validation.",
+    "Legacy v0.1.0 had bypasses in notification-before-tools/list framing, two-process CLI approvals, free-form command guard, and SQL FROM/denylist checks; fixed with regression tests in v0.2.0."
+  ],
+  "protects": [
+    "Prevents a tool modified after lockfile pinning from being shown or run once verified via a filtered tools/list response.",
+    "Rejects duplicate JSON keys (including \\uXXXX escapes), raw or escaped NUL bytes, nesting depth > 32, and frames > 256 KiB.",
+    "Enforces default-deny YAML RBAC/ABAC roles supplied out-of-band (--role / CAPBOLT_ROLE) and prunes denied tools from tools/list.",
+    "Supports two-process HITL approvals (capbolt proxy + capbolt approve) bound to SHA-256 of canonical args with single-use consumption.",
+    "Blocks path traversal, symlinks escaping the jail root, NTFS ADS syntax, and sensitive path segments (.env, .ssh, .aws, .kube).",
+    "Scrubs known secret patterns (AWS, GitHub, Stripe, OpenAI/Anthropic, Slack, JWT, PEM keys, Bearer tokens, DB URIs) from outputs and audit logs.",
+    "Produces SHA-256 hash-chained audit.jsonl with exact-line tamper verification via capbolt audit verify."
+  ],
+  "does_not_protect": [
+    "Does not isolate an agent that can write directly to CAPBOLT_APPROVAL_DIR, policy.yaml, capbolt.lock, or the capbolt binary.",
+    "Does not replace a read-only database role or OS/container sandboxing for upstream MCP servers.",
+    "Does not proxy remote HTTP/SSE MCP transports.",
+    "Does not prevent DNS rebinding or TLS/network attacks after an allowed HTTPS domain passes Layer 3 URL parsing.",
+    "Does not guarantee DLP completeness for arbitrary custom secret formats outside the configured regex rules."
+  ],
+  "layers": [
+    {
+      "id": "L1",
+      "name": "Admission",
+      "module": "src/admission.rs",
+      "summary": "256 KiB cap, JSON depth \u2264 32, raw and \\u0000 NUL rejection, raw-byte duplicate-key scanner."
+    },
+    {
+      "id": "L2",
+      "name": "Access & Schema Pinning",
+      "module": "src/policy.rs, src/lockfile.rs",
+      "summary": "Default-deny YAML RBAC/ABAC, tools/list pruning, RFC 8785 SHA-256 lockfile, notifications/tools/list_changed invalidation, kill switch."
+    },
+    {
+      "id": "L3",
+      "name": "Input Hardening",
+      "module": "src/hardening.rs",
+      "summary": "Anchored path jail, read-only SQL AST with strict function allowlist and no FROM table functions, SSRF allowlist, exact allowed_argv command guard."
+    },
+    {
+      "id": "L4",
+      "name": "Cryptographic HITL",
+      "module": "src/hitl.rs",
+      "summary": "Raw tool and canonical JSON review on stderr, atomic two-process pending/decision files, SHA-256 binding, single-use consumption."
+    },
+    {
+      "id": "L5",
+      "name": "Secret Redaction",
+      "module": "src/redactor.rs",
+      "summary": "SIMD aho-corasick prefilter + ASCII DFA regexes scrubbing outputs and audit records."
+    },
+    {
+      "id": "L6",
+      "name": "Audit Chain",
+      "module": "src/audit.rs",
+      "summary": "Non-blocking bounded mpsc writer producing SHA-256 hash-chained audit.jsonl with capbolt audit verify."
+    },
+    {
+      "id": "L7",
+      "name": "Concurrent stdio Proxy",
+      "module": "src/proxy.rs",
+      "summary": "Bidirectional id-matched JSON-RPC proxy handling notifications and server-to-client requests without deadlock."
+    }
+  ],
+  "cli_commands": [
+    "capbolt proxy --policy <POLICY> [--role <ROLE>] [--lock <LOCK>] [--audit <AUDIT>] [--base-dir <DIR>] -- <UPSTREAM>...",
+    "capbolt demo",
+    "capbolt init --client <claude-desktop|claude-code|cursor|vscode> --policy <POLICY> [--role <ROLE>] [--config <PATH>]",
+    "capbolt unwrap --client <claude-desktop|claude-code|cursor|vscode> [--config <PATH>]",
+    "capbolt lock [--out <PATH>] -- <UPSTREAM>...",
+    "capbolt approve <CHALLENGE_ID>",
+    "capbolt kill --on | --off",
+    "capbolt audit verify <PATH>",
+    "capbolt bench [--iterations <N>]"
+  ]
+}

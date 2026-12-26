@@ -7,10 +7,10 @@ Thank you for your interest in contributing to **capbolt**. Every change must pr
 Before opening a pull request, verify that your change satisfies all six invariants:
 
 1. **Zero `unsafe` Code:** `#![forbid(unsafe_code)]` is enforced at the crate root (`src/lib.rs` and `src/main.rs`). Do not introduce `unsafe` dependencies when a safe Rust alternative exists (for example, we use `serde-saphyr` rather than C-backed `unsafe-libyaml`).
-2. **Fail-Closed Everywhere:** Any parse error, missing file, unknown role, unpinned or mutated tool schema, malformed SQL AST, or unreadable kill switch must deny the request immediately.
+2. **Default-Deny Semantics:** Any parse error, missing file, unknown role, unverified/mutated tool schema, unallowlisted SQL function, non-exact `argv`, or unreadable kill switch must deny the request.
 3. **Anti-Enumeration Uniform Errors:** Denied `tools/call` responses returned to the AI model must emit only `"Tool call denied by capbolt policy (ref: <audit_id>)"`. Diagnostic details belong exclusively in the local audit log and `stderr`.
 4. **Strict `stdio` Discipline:** During `capbolt proxy`, `stdout` is reserved exclusively for JSON-RPC 2.0 frames. Route all logs, warnings, and HITL prompts to `stderr`.
-5. **Sub-Millisecond Hot Path:** Keep blocking disk I/O out of the request path, keep SIMD `aho-corasick` prefiltering ahead of `.unicode(false)` ASCII regexes, and enqueue audit records non-blockingly over the bounded `mpsc` channel.
+5. **Verified Docs:** Any symbol change cited in `guideline/agent.md` must pass `python3 scripts/check-docs-symbols.py`.
 6. **Zero Feature Bloat:** Do not add web dashboards, Streamable HTTP servers, SQLite databases, OpenTelemetry exporters, or LLM-in-the-loop guardrails to the core binary.
 
 ## Local Development Workflow
