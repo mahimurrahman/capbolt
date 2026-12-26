@@ -6,8 +6,6 @@
 
 use crate::policy::ToolHardeningRule;
 use serde_json::Value;
-#[cfg(feature = "os")]
-use soft_canonicalize::anchored_canonicalize;
 use sqlparser::ast::{
     Expr, Function, Query, SelectItem, SetExpr, Statement, TableFactor, Visit, Visitor,
 };
@@ -203,9 +201,9 @@ fn resolve_root(base_dir: &Path, root: &str) -> PathBuf {
 
 /// Pure lexical Path Jail validator (zero filesystem I/O, `wasm32`-safe).
 ///
-/// Blocks empty paths, null bytes, NTFS ADS (`:stream`), `..` parent traversal (both `/` and `\`),
-/// sensitive path segments (`.env`, `.ssh`, `.aws`, `.kube`, `id_rsa`, `id_ed25519`), and
-/// absolute paths escaping `root`.
+/// Blocks empty paths, relative paths, null bytes, NTFS ADS (`:stream`), `..` parent traversal
+/// (both `/` and `\`), sensitive path segments (`.env`, `.ssh`, `.aws`, `.kube`, `id_rsa`,
+/// `id_ed25519`), and absolute paths escaping `root`.
 pub fn validate_path_jail_lexical(raw_path: &str, root: &str) -> Result<(), HardeningError> {
     if raw_path.is_empty() {
         return Err(HardeningError::PathJailViolation("empty path".into()));
@@ -247,23 +245,27 @@ pub fn validate_path_jail_lexical(raw_path: &str, root: &str) -> Result<(), Hard
         || (raw_path.len() >= 2
             && raw_path.as_bytes()[0].is_ascii_alphabetic()
             && raw_path.as_bytes()[1] == b':');
-    if is_abs {
-        let norm_root: Vec<&str> = root
-            .split(['/', '\\'])
-            .filter(|s| !s.is_empty() && *s != ".")
-            .collect();
-        let norm_path: Vec<&str> = raw_path
-            .split(['/', '\\'])
-            .filter(|s| !s.is_empty() && *s != ".")
-            .collect();
-        if norm_root.is_empty()
-            || norm_path.len() < norm_root.len()
-            || norm_path[..norm_root.len()] != norm_root[..]
-        {
-            return Err(HardeningError::PathJailViolation(
-                "absolute path escapes jail root".into(),
-            ));
-        }
+    if !is_abs {
+        return Err(HardeningError::PathJailViolation(
+            "relative paths are forbidden for path_jail; pass an absolute path inside the jail root".into(),
+        ));
+    }
+
+    let norm_root: Vec<&str> = root
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let norm_path: Vec<&str> = raw_path
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if norm_root.is_empty()
+        || norm_path.len() < norm_root.len()
+        || norm_path[..norm_root.len()] != norm_root[..]
+    {
+        return Err(HardeningError::PathJailViolation(
+            "absolute path escapes jail root".into(),
+        ));
     }
 
     Ok(())
@@ -317,26 +319,18 @@ pub fn validate_path_jail(raw_path: &str, root: &Path) -> Result<PathBuf, Harden
         HardeningError::PathJailViolation(format!("root canonicalization failed: {e}"))
     })?;
 
-    // If raw_path is absolute, verify it starts inside canonical_root before anchoring;
-    // if relative, resolve inside canonical_root and check symlink targets via soft_canonicalize.
-    let target_to_check = if candidate_path.is_absolute() {
-        soft_canonicalize::soft_canonicalize(candidate_path).map_err(|e| {
-            HardeningError::PathJailViolation(format!("path canonicalization failed: {e}"))
-        })?
-    } else {
-        let real_resolved =
-            soft_canonicalize::soft_canonicalize(canonical_root.join(candidate_path)).map_err(
-                |e| HardeningError::PathJailViolation(format!("symlink resolution failed: {e}")),
-            )?;
-        if !real_resolved.starts_with(&canonical_root) {
-            return Err(HardeningError::PathJailViolation(
-                "symlink or path escapes jail root".into(),
-            ));
-        }
-        anchored_canonicalize(&canonical_root, candidate_path).map_err(|e| {
-            HardeningError::PathJailViolation(format!("anchored canonicalization failed: {e}"))
-        })?
-    };
+    // Reject relative paths fail-closed: upstream MCP servers resolve relative paths
+    // against their own working directory, which may differ from the jail root.
+    if !candidate_path.is_absolute() {
+        return Err(HardeningError::PathJailViolation(
+            "relative paths are forbidden for path_jail; pass an absolute path inside the jail root".into(),
+        ));
+    }
+
+    // Verify canonicalized absolute path stays inside canonical_root (catches symlinks escaping root).
+    let target_to_check = soft_canonicalize::soft_canonicalize(candidate_path).map_err(|e| {
+        HardeningError::PathJailViolation(format!("path canonicalization failed: {e}"))
+    })?;
 
     if !target_to_check.starts_with(&canonical_root) {
         return Err(HardeningError::PathJailViolation(
