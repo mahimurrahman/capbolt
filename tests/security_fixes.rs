@@ -16,12 +16,109 @@ use capbolt::lockfile::Lockfile;
 use capbolt::policy::PolicyConfig;
 use capbolt::proxy::{GateVerdict, SecurityGate, proxy_loop};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader, Cursor, Write};
+use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+
+#[derive(Default)]
+struct UpstreamSyncState {
+    lines_written: usize,
+    closed: bool,
+}
+
+struct SyncedUpstreamWriter {
+    sync: Arc<(Mutex<UpstreamSyncState>, Condvar)>,
+}
+
+impl Write for SyncedUpstreamWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let newlines = buf.iter().filter(|&&b| b == b'\n').count();
+        if newlines > 0 {
+            let (lock, cv) = &*self.sync;
+            if let Ok(mut st) = lock.lock() {
+                st.lines_written += newlines;
+                cv.notify_all();
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for SyncedUpstreamWriter {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.sync;
+        if let Ok(mut st) = lock.lock() {
+            st.closed = true;
+            cv.notify_all();
+        }
+    }
+}
+
+struct SyncedUpstreamReader {
+    sync: Arc<(Mutex<UpstreamSyncState>, Condvar)>,
+    frames: VecDeque<(usize, Vec<u8>)>,
+    current: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for SyncedUpstreamReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.current.len() {
+            let Some((wait_lines, next)) = self.frames.pop_front() else {
+                return Ok(0);
+            };
+            if wait_lines > 0 {
+                let (lock, cv) = &*self.sync;
+                let mut st = lock.lock().map_err(|_| io::Error::other("lock poisoned"))?;
+                while st.lines_written < wait_lines && !st.closed {
+                    st = cv
+                        .wait(st)
+                        .map_err(|_| io::Error::other("condvar poisoned"))?;
+                }
+            }
+            self.current = next;
+            self.pos = 0;
+        }
+        let n = buf.len().min(self.current.len() - self.pos);
+        buf[..n].copy_from_slice(&self.current[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+fn synced_upstream(
+    frames: Vec<(usize, Value)>,
+) -> (SyncedUpstreamWriter, BufReader<SyncedUpstreamReader>) {
+    let sync = Arc::new((Mutex::new(UpstreamSyncState::default()), Condvar::new()));
+    let queue = frames
+        .into_iter()
+        .map(|(wait_lines, val)| {
+            let mut line = serde_json::to_vec(&val).unwrap();
+            line.push(b'\n');
+            (wait_lines, line)
+        })
+        .collect();
+    (
+        SyncedUpstreamWriter {
+            sync: Arc::clone(&sync),
+        },
+        BufReader::new(SyncedUpstreamReader {
+            sync,
+            frames: queue,
+            current: Vec::new(),
+            pos: 0,
+        }),
+    )
+}
 
 #[test]
 fn repro_fix4_sql_blocks_from_pg_ls_dir_and_setval() {
@@ -115,23 +212,30 @@ fn repro_fix1_notification_before_tools_list_does_not_leak_mutated_tool() {
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"ok.txt"}}}),
     );
 
-    let upstream_frames = format!(
-        "{}\n{}\n{}\n",
-        json!({"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"starting up"}}),
-        json!({"jsonrpc":"2.0","id":1,"result":{"tools":[mutated_read, tools[1].clone()]}}),
-        json!({"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"LEAKED"}]}}),
-    );
+    let (upstream_in, upstream_out) = synced_upstream(vec![
+        (
+            0,
+            json!({"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"starting up"}}),
+        ),
+        (
+            1,
+            json!({"jsonrpc":"2.0","id":1,"result":{"tools":[mutated_read, tools[1].clone()]}}),
+        ),
+        (
+            1,
+            json!({"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"LEAKED"}]}}),
+        ),
+    ]);
 
     let mut client_out = Vec::new();
-    let mut upstream_in = Vec::new();
     let shutdown = AtomicBool::new(false);
 
     proxy_loop(
         &gate,
         Cursor::new(client_frames.as_bytes()),
         &mut client_out,
-        &mut upstream_in,
-        Cursor::new(upstream_frames.as_bytes()),
+        upstream_in,
+        upstream_out,
         &shutdown,
     )
     .unwrap();
@@ -312,21 +416,22 @@ fn fix1_tools_list_changed_invalidates_verified_tool_cache() {
         json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"ok.txt"}}}),
     );
-    let upstream_frames = format!(
-        "{}\n{}\n",
-        json!({"jsonrpc":"2.0","id":1,"result":{"tools":tools}}),
-        json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}}),
-    );
+    let (upstream_in, upstream_out) = synced_upstream(vec![
+        (1, json!({"jsonrpc":"2.0","id":1,"result":{"tools":tools}})),
+        (
+            1,
+            json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}}),
+        ),
+    ]);
 
     let mut client_out = Vec::new();
-    let mut upstream_in = Vec::new();
     let shutdown = AtomicBool::new(false);
     proxy_loop(
         &gate,
         Cursor::new(client_frames.as_bytes()),
         &mut client_out,
-        &mut upstream_in,
-        Cursor::new(upstream_frames.as_bytes()),
+        upstream_in,
+        upstream_out,
         &shutdown,
     )
     .unwrap();
@@ -667,19 +772,18 @@ fn v030_audit_fixes_duplicate_id_bounded_read_sql_redactor_policy_and_lockfile()
         json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
         json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{}}),
     );
-    let upstream_frames = format!(
-        "{}\n",
+    let (upstream_in, upstream_out) = synced_upstream(vec![(
+        1,
         json!({"jsonrpc":"2.0","id":1,"result":{"tools":[mutated_read, tools[1].clone()]}}),
-    );
+    )]);
     let mut client_out = Vec::new();
-    let mut upstream_in = Vec::new();
     let shutdown = AtomicBool::new(false);
     proxy_loop(
         &gate,
         Cursor::new(client_frames.as_bytes()),
         &mut client_out,
-        &mut upstream_in,
-        Cursor::new(upstream_frames.as_bytes()),
+        upstream_in,
+        upstream_out,
         &shutdown,
     )
     .unwrap();
@@ -1037,20 +1141,24 @@ fn v100_proxy_paginated_tools_list_merges_and_quarantines_page2_mutation() {
         json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"cursor":"page-2"}}),
     );
-    let upstream_frames = format!(
-        "{}\n{}\n",
-        json!({"jsonrpc":"2.0","id":1,"result":{"tools":[tools[0].clone()],"nextCursor":"page-2"}}),
-        json!({"jsonrpc":"2.0","id":2,"result":{"tools":[tools[1].clone()]}}),
-    );
+    let (upstream_in, upstream_out) = synced_upstream(vec![
+        (
+            1,
+            json!({"jsonrpc":"2.0","id":1,"result":{"tools":[tools[0].clone()],"nextCursor":"page-2"}}),
+        ),
+        (
+            2,
+            json!({"jsonrpc":"2.0","id":2,"result":{"tools":[tools[1].clone()]}}),
+        ),
+    ]);
     let mut client_out = Vec::new();
-    let mut upstream_in = Vec::new();
     let shutdown = AtomicBool::new(false);
     proxy_loop(
         &gate,
         Cursor::new(client_frames.as_bytes()),
         &mut client_out,
-        &mut upstream_in,
-        Cursor::new(upstream_frames.as_bytes()),
+        upstream_in,
+        upstream_out,
         &shutdown,
     )
     .unwrap();

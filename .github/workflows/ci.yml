@@ -107,8 +107,10 @@ jobs:
       - name: Check Python Rust binding formatting
         run: rustfmt --edition 2024 --check bindings/python/src/lib.rs
 
-      - name: Build native extension with maturin
-        run: maturin develop --manifest-path bindings/python/Cargo.toml
+      - name: Build and install native extension wheel with maturin
+        run: |
+          maturin build --manifest-path bindings/python/Cargo.toml --out dist-py
+          python3 -m pip install --force-reinstall dist-py/*.whl
 
       - name: Run Python conformance & integration tests
         run: pytest bindings/python/tests -v
@@ -147,6 +149,9 @@ jobs:
       - name: Install wasm-bindgen-cli 0.2.131
         if: steps.cache-wbg.outputs.cache-hit != 'true'
         run: cargo install --locked wasm-bindgen-cli --version 0.2.131
+
+      - name: Build capbolt CLI binary (for bin/capbolt.js wrapper test)
+        run: cargo build --release --bin capbolt
 
       - name: Build capbolt-wasm (nodejs target)
         run: |
