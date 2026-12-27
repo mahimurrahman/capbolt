@@ -1,0 +1,37 @@
+name: Bug Report
+description: Report a bug, regression, or unexpected proxy behavior (use Security Advisories for vulnerabilities).
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If you found a **security vulnerability**, please do **not** open a public issue. Use [GitHub Security Advisories](https://github.com/mahimurrahman/capbolt/security/advisories/new) as described in `SECURITY.md`.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Commands, policy snippet, and steps to reproduce.
+      placeholder: |
+        capbolt proxy --policy policy.yaml --role analyst -- <upstream>
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: CapBolt version / commit
+      placeholder: v1.0.0
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: OS, architecture, Rust/Python/Node version, MCP client.
+      placeholder: Linux x86_64, Rust 1.89, Claude Code

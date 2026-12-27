@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report
+    url: https://github.com/mahimurrahman/capbolt/security/advisories/new
+    about: Please report security vulnerabilities privately via GitHub Security Advisories (see SECURITY.md).
+  - name: Documentation & Guides
+    url: https://capbolt-web.vercel.app/docs
+    about: Check the Human Handbook, Agent Spec, and CLI docs before opening a question issue.
