@@ -5,7 +5,7 @@
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org)
 [![Release v1.0.0](https://img.shields.io/badge/release-v1.0.0-16a34a.svg)](https://github.com/mahimurrahman/capbolt/releases/tag/v1.0.0)
 [![Website](https://img.shields.io/badge/website-capbolt--web.vercel.app-1846b8.svg)](https://capbolt-web.vercel.app)
-[![M8ven Score](https://m8ven.ai/badge/mcp/mahimurrahman-capbolt-muge9j?v=7c901431d279788b476a6dddd8f9f8de)](https://m8ven.ai/mcp/mahimurrahman-capbolt-muge9j?s=readme)
+[![M8ven Score](https://m8ven.ai/badge/mcp/mahimurrahman-capbolt-muge9j?v=5faae9a31f1b88b22fd45fb2c36992c8)](https://m8ven.ai/mcp/mahimurrahman-capbolt-muge9j?s=readme)
 
 > **A changed MCP tool never runs.**  
 > Deterministic `stdio` security proxy and multi-language SDK in pure safe Rust (`#![forbid(unsafe_code)]`, default-deny YAML, zero LLM calls).
