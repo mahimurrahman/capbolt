@@ -119,6 +119,12 @@ enum Commands {
     Lock {
         #[arg(long, default_value = "capbolt.lock")]
         out: PathBuf,
+        /// Print sanitized tool definitions and hashes and confirm before writing the lockfile
+        #[arg(long)]
+        review: bool,
+        /// Skip interactive confirmation prompt when using --review (required for non-interactive stdin)
+        #[arg(long)]
+        yes: bool,
         /// Upstream MCP server command and arguments (after `--`)
         #[arg(last = true, required = true)]
         upstream: Vec<String>,
@@ -354,10 +360,74 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
 
-        Commands::Lock { out, upstream } => {
+        Commands::Lock {
+            out,
+            review,
+            yes,
+            upstream,
+        } => {
             let tools = probe_upstream_tools(&upstream, Duration::from_secs(15))?;
             let mut lockfile = Lockfile::new();
             lockfile.pin_tools(&tools).map_err(|e| e.to_string())?;
+
+            if review {
+                println!(
+                    "Discovered {} tool(s) (sanitized for terminal review):",
+                    tools.len()
+                );
+                for tool in &tools {
+                    let name = tool
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("<unnamed>");
+                    let desc = tool
+                        .get("description")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let sha = lockfile
+                        .pins
+                        .get(name)
+                        .map(String::as_str)
+                        .unwrap_or("<unpinned>");
+                    let pretty =
+                        serde_json::to_string_pretty(tool).unwrap_or_else(|_| tool.to_string());
+                    println!(
+                        "\n--- {} (sha256: {}) ---",
+                        sanitize_display_text(name),
+                        sha
+                    );
+                    if !desc.is_empty() {
+                        println!("description: {}", sanitize_display_text(desc));
+                    }
+                    println!("{}", sanitize_display_text(&pretty));
+                }
+                println!();
+
+                if !yes {
+                    if !io::stdin().is_terminal() {
+                        return Err(
+                            "non-interactive stdin with --review requires --yes to write lockfile"
+                                .into(),
+                        );
+                    }
+                    print!(
+                        "Pin these {} tool(s) to '{}'? [y/N]: ",
+                        lockfile.pins.len(),
+                        out.display()
+                    );
+                    io::stdout().flush().map_err(|e| e.to_string())?;
+                    let mut reply = String::new();
+                    io::stdin()
+                        .read_line(&mut reply)
+                        .map_err(|e| e.to_string())?;
+                    let ans = reply.trim().to_ascii_lowercase();
+                    if ans != "y" && ans != "yes" {
+                        println!("Aborted; lockfile '{}' was not written.", out.display());
+                        return Ok(ExitCode::FAILURE);
+                    }
+                }
+            }
+
             lockfile.save(&out).map_err(|e| e.to_string())?;
             println!(
                 "Pinned {} tool(s) to '{}'.",
